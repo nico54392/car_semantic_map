@@ -114,7 +114,9 @@ class OnlineEmbeddingMap:
         np.add.at(self.psum, r, pw)
         np.add.at(self.count, r, 1)
         if labels is not None:
-            np.add.at(self.lsum, (r, labels[v, u].astype(int)), 1)
+            lab = labels[v, u].astype(int)
+            ok = (lab >= 0) & (lab < self.lsum.shape[1])
+            np.add.at(self.lsum, (r[ok], lab[ok]), 1)
         self.keyframes.append(np.asarray(T_world_cam, float))
         self._class_cache.clear()
         return len(pw)

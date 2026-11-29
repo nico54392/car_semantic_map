@@ -12,6 +12,8 @@
 //                                 pose_source:=topic, no TF needed.
 // Same conventions as SceneCapture.cs (Unity (x,y,z) -> ROS (z,-x,y), fx = fy from the vertical FOV).
 // Depth comes from raycasts, so everything that should appear needs a collider.
+// Optional ground truth (Labels = a GTLabels component): /camera/labels/image_raw mono16 class id per pixel,
+// same stamp as the depth, and /camera/labels/classes (std_msgs/String JSON {id: name}, every 2 s).
 // Physical Camera must be OFF (lens shift would break the intrinsics).
 using System;
 using Unity.Collections;
@@ -37,13 +39,19 @@ public class RGBDPublisher : MonoBehaviour
     public float rate = 3f;
     public float maxDistance = 20f;
     public LayerMask raycastMask = ~0;
+    [Tooltip("Optional: GTLabels on this camera. Then it also publishes the class of every depth pixel (mono16) "
+             + "and the class names, so the live map can be scored against Unity's ground truth")]
+    public GTLabels labels;
+    public string labelTopic = "/camera/labels/image_raw";
+    public string classesTopic = "/camera/labels/classes";
 
     Camera cam;
     ROSConnection ros;
     float next;
     RenderTexture rt;
     Texture2D tex;
-    byte[] rgbBuf, depthBuf;
+    byte[] rgbBuf, depthBuf, labelBuf;
+    float nextClasses;
 
     void Start()
     {
@@ -54,11 +62,17 @@ public class RGBDPublisher : MonoBehaviour
         ros.RegisterPublisher<ImageMsg>(rgbTopic);
         ros.RegisterPublisher<ImageMsg>(depthTopic);
         ros.RegisterPublisher<CameraInfoMsg>(infoTopic);
+        if (labels != null)
+        {
+            ros.RegisterPublisher<ImageMsg>(labelTopic);
+            ros.RegisterPublisher<StringMsg>(classesTopic);
+        }
         ros.RegisterPublisher<PoseStampedMsg>(poseTopic);
         rt = new RenderTexture(width, height, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
         tex = new Texture2D(width, height, TextureFormat.RGB24, false);
         rgbBuf = new byte[width * height * 3];
         depthBuf = new byte[width * height * 4];
+        labelBuf = new byte[width * height * 2];
     }
 
     void OnDestroy()
@@ -126,6 +140,22 @@ public class RGBDPublisher : MonoBehaviour
         Vector3 p0 = cam.transform.position, fwd = cam.transform.forward;
         for (int i = 0; i < n; i++)
             depth[i] = hits[i].collider != null ? Vector3.Dot(hits[i].point - p0, fwd) : 0f;
+        if (labels != null)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                int id = hits[i].collider != null ? labels.ClassAt(hits[i]) : 0;
+                labelBuf[2 * i] = (byte)(id & 0xFF);              // mono16, little-endian
+                labelBuf[2 * i + 1] = (byte)((id >> 8) & 0xFF);
+            }
+            ros.Publish(labelTopic, new ImageMsg { header = header, height = (uint)height, width = (uint)width,
+                                                   encoding = "mono16", is_bigendian = 0, step = (uint)(width * 2), data = labelBuf });
+            if (Time.realtimeSinceStartup >= nextClasses)
+            {
+                nextClasses = Time.realtimeSinceStartup + 2f;
+                ros.Publish(classesTopic, new StringMsg(labels.ClassesJson()));
+            }
+        }
         cmds.Dispose(); hits.Dispose();
         Buffer.BlockCopy(depth, 0, depthBuf, 0, depthBuf.Length);
         ros.Publish(depthTopic, new ImageMsg { header = header, height = (uint)height, width = (uint)width,

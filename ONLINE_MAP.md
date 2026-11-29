@@ -87,6 +87,32 @@ Point spacing on a surface at depth z is `stride * z / fx`. Unity's 320×240 at 
 default stride 4 gave ~19 cm between points at 10 m and ~38 cm at 20 m (sparser than the 0.1 m voxels). The default
 is now stride 2.
 
+## Scoring the live map against Unity ground truth
+This is stage 01's third "Done when": does the robot's own embedding map beat a labels baseline?
+1. Unity: add `GTLabels` (`unity/GTLabels.cs`) to the robot camera and drag it into `RGBDPublisher`'s **Labels**
+   field. It gives every depth pixel a class: a `TerrainClass` on the object first, then the terrain layer, then
+   name rules (lamp_pole -> pole, hedge -> bush, ...), then the material of the hit triangle (asphalt_* vs
+   sideway_tile on the city's single ground mesh). The defaults cover the city and the course. With
+   `reportUnlabelled` on, the Console lists every 10 s the most-hit objects/materials with no class: add rules.
+   The material step needs colliders on the render meshes; turn off the city's `city_part_collider` if the ground
+   comes out unlabelled.
+2. Mapper with labels: `python tools/semantic_mapper.py --ros-args -p pose_source:=topic -p max_depth:=20.0 -p labels_topic:=/camera/labels/image_raw`
+   Scan and save as usual.
+3. Score:
+   ```bash
+   L=$(ls -td ~/nico_ws/scenes/live_* | head -1)
+   python tools/live_to_scene.py $L            # $L/scene/: views, map.ply (live voxels + GT), preds/live_pe-b.npz
+   python tools/scene_eval.py compare $L/scene # table + report.md + top-down comparison
+   ```
+   Any rebuild can be scored too: `live_to_scene.py $L --map $L/rebuild/d20_s2_v0.1/embedded_map.npz`.
+4. Labels baseline: run SAM3 on `$L/scene/views/*_rgb.png` with `$L/scene/sam3_prompts.json` (class id ->
+   prompts), one png per view with the class id per pixel (`000000.png`, ...), then
+   `python tools/scene_eval.py fuse-labels $L/scene --labels <png dir> --name sam3_vote` and `compare` again.
+   Same voxels, same GT, so the rows compare directly.
+
+Synthetic end-to-end check (fake features): live map 0.97 accuracy, GT label images fused 1.00, majority 0.63;
+the convention check agrees 100% between views and map, so frames and stamps line up.
+
 ## Real robot / handheld D435i
 
 ```bash

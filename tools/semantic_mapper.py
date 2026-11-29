@@ -23,6 +23,9 @@ Pose
   pose_source = tf     map_frame <- the depth image's frame_id (RealSense optical frame; Unity: see RGBDPublisher)
   pose_source = topic  geometry_msgs/PoseStamped of the camera (OpenCV optical axes) in the map frame
 Keyframes: only when the camera moved >= kf_dist m or turned >= kf_angle deg (and at most every kf_period s).
+Unity ground truth (optional): GTLabels on the camera + -p labels_topic:=/camera/labels/image_raw. Each voxel then
+also keeps a vote of the true class, keyframes record the label image, and save writes gt_classes.json, so
+tools/live_to_scene.py can score the live map against Unity (stage 01's "beats the labels baseline").
 Every keyframe that goes into the map is also recorded to <out_dir>/keyframes/ (rgb, depth, K, pose; param
 record:=false to turn off), so the map can be rebuilt offline with other settings (max_depth, stride, voxel,
 backbone) without the robot: python tools/rebuild_live_map.py <out_dir> --max_depth 10 20 30
@@ -67,6 +70,14 @@ def image_to_numpy(msg):
     if enc in ("mono8", "8uc1"):
         return np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)[:, :msg.width].copy()
     raise ValueError(f"unsupported image encoding {msg.encoding}")
+
+
+def labels_to_numpy(msg):
+    """class-id image (mono16 / 16UC1 / mono8) -> HxW int, raw ids (no millimetre scaling)"""
+    enc = msg.encoding.lower()
+    dt = np.uint8 if enc in ("mono8", "8uc1") else np.uint16
+    a = np.frombuffer(msg.data, dt).reshape(msg.height, msg.step // np.dtype(dt).itemsize)[:, :msg.width]
+    return a.astype(np.int64)
 
 
 def quat_to_R(x, y, z, w):
@@ -121,6 +132,8 @@ class SemanticMapper(Node):
         self.stride = P("stride", 2)                           # every stride-th pixel. Point spacing at depth z is
                                                                # stride*z/fx: stride 4 at 320x240 = 19 cm at 10 m
         self.record = P("record", True)                        # keyframes -> <out_dir>/keyframes/ for offline rebuilds
+        self.labels_topic = P("labels_topic", "")              # Unity GT: /camera/labels/image_raw (RGBDPublisher + GTLabels)
+        self.classes_topic = P("classes_topic", "/camera/labels/classes")
         self.kf_dist = P("kf_dist", 0.3)
         self.kf_angle = P("kf_angle", 15.0)
         self.kf_period = P("kf_period", 0.5)
@@ -141,6 +154,7 @@ class SemanticMapper(Node):
         self.dirty, self.score_key, self.scores, self.msgs = True, None, None, None
         self.warned = set()
         self.n_rec = 0                                         # recorded keyframes (keeps counting across clear)
+        self.gt_classes = None                                 # {id: name} from /camera/labels/classes
 
         self.tf = Buffer(); TransformListener(self.tf, self)
         if self.pose_source == "topic":
@@ -148,6 +162,9 @@ class SemanticMapper(Node):
         subs = [message_filters.Subscriber(self, Image, self.rgb_topic, qos_profile=qos_profile_sensor_data),
                 message_filters.Subscriber(self, Image, self.depth_topic, qos_profile=qos_profile_sensor_data),
                 message_filters.Subscriber(self, CameraInfo, self.info_topic, qos_profile=qos_profile_sensor_data)]
+        if self.labels_topic:
+            subs.append(message_filters.Subscriber(self, Image, self.labels_topic, qos_profile=qos_profile_sensor_data))
+            self.create_subscription(String, self.classes_topic, self.on_classes, 10)
         message_filters.ApproximateTimeSynchronizer(subs, 10, 0.1).registerCallback(self.on_frame)
         self.create_subscription(String, "/semantic_map/prompt", lambda m: self.set_prompt(m.data), 10)
         self.create_subscription(Float32, "/semantic_map/threshold", lambda m: self.set_threshold(m.data), 10)
@@ -203,8 +220,18 @@ class SemanticMapper(Node):
             self.warned.add("tf"); self.get_logger().warn(f"no TF {self.map_frame} <- {frame} yet: {err}")
         return None
 
+    def on_classes(self, msg):
+        import json
+        try:
+            c = {int(k): v for k, v in json.loads(msg.data).items()}
+        except Exception as e:
+            self.get_logger().warn(f"bad classes JSON: {e}"); return
+        if c != self.gt_classes:
+            self.gt_classes = c
+            self.get_logger().info(f"GT classes: {len(c)} ({', '.join(list(c.values())[:8])}...)")
+
     # ---- frames -> keyframes
-    def on_frame(self, rgb_msg, depth_msg, info_msg):
+    def on_frame(self, rgb_msg, depth_msg, info_msg, labels_msg=None):
         now = time.time()
         if now - self.t_last_kf < self.kf_period:
             return
@@ -218,8 +245,13 @@ class SemanticMapper(Node):
                 return
         try:
             rgb, depth = image_to_numpy(rgb_msg), image_to_numpy(depth_msg)
+            labels = labels_to_numpy(labels_msg) if labels_msg is not None else None
         except ValueError as e:
             self.get_logger().error(str(e)); return
+        if labels is not None and labels.shape != depth.shape:
+            if "lsize" not in self.warned:
+                self.warned.add("lsize"); self.get_logger().warn(f"labels {labels.shape} != depth {depth.shape}: ignoring labels")
+            labels = None
         K = np.array(info_msg.k, float).reshape(3, 3)
         if depth.shape != rgb.shape[:2]:
             if "size" not in self.warned:
@@ -234,23 +266,24 @@ class SemanticMapper(Node):
                 self.jobs.get_nowait()                         # drop the older pending keyframe
             except queue.Empty:
                 pass
-        self.jobs.put((rgb, depth, K, T))
+        self.jobs.put((rgb, depth, K, T, labels))
         self.last_kf, self.t_last_kf = T, now
 
     def worker(self):
         while True:
-            rgb, depth, K, T = self.jobs.get()
+            rgb, depth, K, T, labels = self.jobs.get()
             t0 = time.time()
             with torch.inference_mode():
                 feats = self.map.ex.image_features(rgb)        # GPU, outside the lock
             feats = to_np(feats)
             with self.lock:
-                n = self.map.insert(rgb, depth, K, T, features=feats)
+                n = self.map.insert(rgb, depth, K, T, features=feats, labels=labels,
+                                    n_labels=None if labels is None else N_LABELS)
                 self.dirty = True
                 k = len(self.map.keyframes)
             if self.record:
                 try:
-                    save_keyframe(Path(self.out_dir) / "keyframes", self.n_rec, rgb, depth, K, T)
+                    save_keyframe(Path(self.out_dir) / "keyframes", self.n_rec, rgb, depth, K, T, labels, self.gt_classes)
                     self.n_rec += 1
                 except Exception as e:
                     if "rec" not in self.warned:
@@ -298,6 +331,9 @@ class SemanticMapper(Node):
     def srv_save(self, req, res):
         with self.lock:
             out = self.map.save(self.out_dir)
+            if self.gt_classes:
+                import json
+                (Path(self.out_dir) / "gt_classes.json").write_text(json.dumps({str(k): v for k, v in self.gt_classes.items()}))
         res.success, res.message = True, (f"saved {out} ({self.map.n} voxels, {len(self.map.keyframes)} keyframes"
                                           + (", recorded in keyframes/" if self.record else "")
                                           + f"). Use: python tools/prompt_drive.py {Path(out).parent} --map ai")
@@ -327,10 +363,19 @@ def depth_report(depth, dmin, dmax):
             f"no hit {nohit.sum() / n:.0%}, too close {near.sum() / n:.0%}, 95th pct of hits {p95} m")
 
 
-def save_keyframe(folder, i, rgb, depth, K, T):
+N_LABELS = 256          # GT class ids above this are ignored in the vote
+
+
+def save_keyframe(folder, i, rgb, depth, K, T, labels=None, classes=None):
+    import json
     folder.mkdir(parents=True, exist_ok=True)
+    extra = {}
+    if labels is not None:
+        extra["labels"] = np.asarray(labels, np.uint16)
+    if classes:
+        extra["classes"] = np.array(json.dumps({str(k): v for k, v in classes.items()}))
     np.savez_compressed(folder / f"kf_{i:04d}.npz", rgb=rgb, depth=np.asarray(depth, np.float32),
-                        K=np.asarray(K, float), T_world_cam=np.asarray(T, float))
+                        K=np.asarray(K, float), T_world_cam=np.asarray(T, float), **extra)
 
 
 def main():
