@@ -115,28 +115,42 @@ the convention check agrees 100% between views and map, so frames and stamps lin
 
 ## Real robot / handheld D435i
 
+One command: camera + RTAB-Map (visual odometry, gives the pose as TF) + mapper + RViz.
 ```bash
-ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true pointcloud.enable:=false
-# pose: any SLAM/VO that publishes TF map -> camera_color_optical_frame, e.g. RTAB-Map's RGB-D odometry + mapping
-python tools/semantic_mapper.py --ros-args \
-  -p rgb_topic:=/camera/camera/color/image_raw \
-  -p depth_topic:=/camera/camera/aligned_depth_to_color/image_raw \
-  -p info_topic:=/camera/camera/color/camera_info \
-  -p pose_source:=tf -p max_depth:=4.0
-rviz2 -d config/rviz/semantic_map.rviz      # set the camera Image display to /camera/camera/color/image_raw
+sudo apt install ros-humble-realsense2-camera ros-humble-rtabmap-ros     # once
+source /opt/ros/humble/setup.bash             # not inside conda: the launch starts the mapper with nico_clip's python
+cd ~/nico_ws/src/car_semantic_map
+ros2 launch config/realsense/d435i_semantic_map.launch.py
 ```
+Arguments: `cam:=/camera` for realsense2_camera older than 4.54 (check `ros2 topic list | grep color`),
+`max_depth:=3.0`, `stride:=1`, `rtabmap:=false` (bring your own TF `map -> camera_color_optical_frame`),
+`rviz:=false`, `python:=<interpreter>`. The mapper gets the OpenSSL and offline-weights fixes by itself.
+Prompts, threshold, save and `prompt_drive` work exactly as in Unity.
 
-- **Topic names.** Recent `realsense2_camera` versions use the `/camera/camera/...` namespace. Check with `ros2 topic list`.
-- **Depth.** It must be **aligned** to colour (`align_depth.enable:=true`). The mapper reads 16UC1 in millimetres.
-- **No pose source, no map.** Without SLAM/VO publishing TF, the mapper waits and warns `no TF map <- ...`.
+First handheld test:
+1. Launch, wait for `semantic_mapper: waiting for ...` and RTAB-Map's odometry messages.
+2. In RViz set the Image display to `/camera/camera/color/image_raw` (the config has Unity's topic).
+3. Walk slowly round a room or a corridor (fast turns lose visual odometry; RTAB-Map then warns and the mapper
+   gets no new pose). Keyframe lines show up in the mapper's log with the depth report.
+4. Prompt: `ros2 topic pub --once /semantic_map/prompt std_msgs/msg/String "{data: 'chair'}"`, then save.
+5. Offline afterwards: `rebuild_live_map.py` works on the recording like for Unity.
+
+Notes
+- **Depth.** Must be **aligned** to colour (the launch sets `align_depth.enable:=true`). 16UC1 millimetres is read as metres.
+- **No pose, no map.** Without TF `map <- camera_color_optical_frame` the mapper waits and warns `no TF map <- ...`.
+  `ros2 run tf2_ros tf2_echo map camera_color_optical_frame` should print a pose.
+- Not run yet on the real camera (written without ROS here): expect a first-run fix or two, most likely topic
+  names or RTAB-Map argument names for its version.
 
 ## Parameters worth knowing
 
 | param | default | what it does |
 |---|---|---|
 | `voxel` | 0.1 | map resolution (m) |
-| `max_depth` | 5.0 | ignore depth beyond this distance. Use ~4 for the D435i outdoors, more in Unity |
-| `stride` | 4 | use every 4th pixel, which is enough at 0.1 m voxels |
+| `max_depth` | 5.0 | ignore depth beyond this distance. ~4 for the D435i outdoors, 20+ in Unity |
+| `stride` | 2 | every 2nd pixel. Point spacing at depth z is stride·z/fx |
+| `record` | true | keyframes to `<out_dir>/keyframes/` for `rebuild_live_map.py` / `live_to_scene.py` |
+| `labels_topic` | "" | Unity GT class image (`/camera/labels/image_raw`), for scoring |
 | `kf_dist` / `kf_angle` / `kf_period` | 0.3 m / 15° / 0.5 s | when a frame becomes a keyframe |
 | `prompt` / `threshold` | "" / 0.5 | what to look for, and what counts as a match |
 | `mode` | prob | `prob` = P(prompt beats every ontology class); `cosine` = raw similarity |
@@ -148,4 +162,4 @@ rviz2 -d config/rviz/semantic_map.rviz      # set the camera Image display to /c
 - **No loop closure or relocalisation in the mapper.** The map is only as good as the pose source: Unity is perfect, the real robot is only as good as RTAB-Map.
 - **Moving things (people walking) leave trails.** Voxels average over time and are never removed. Use `clear` to start over.
 - **Fine attributes depend on resolution.** "The red hat" works up close; far away it's a few 16 px patches.
-- **There's no GT label image from Unity yet.** That means no per-class score for the live map. The offline route (`SceneCapture` → `scene_eval`) still does that.
+- **Per-class score needs the Unity labels** (`GTLabels` + `labels_topic`, see "Scoring the live map"). On the real robot there's no GT.

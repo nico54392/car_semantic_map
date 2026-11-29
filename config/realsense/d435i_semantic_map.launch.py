@@ -1,0 +1,89 @@
+# D435i -> live semantic map, one command. Camera + RTAB-Map (visual odometry, gives TF map -> camera) +
+# semantic_mapper (PE-B, in the nico_clip env) + RViz.
+#
+#   source /opt/ros/humble/setup.bash          # NOT inside conda: the launch starts the mapper with conda's python
+#   cd ~/nico_ws/src/car_semantic_map
+#   ros2 launch config/realsense/d435i_semantic_map.launch.py
+#   ros2 launch config/realsense/d435i_semantic_map.launch.py max_depth:=3.0 rviz:=false
+#
+# Needs: sudo apt install ros-humble-realsense2-camera ros-humble-rtabmap-ros
+# Prompts, threshold, save: same as Unity (see ONLINE_MAP.md), e.g.
+#   ros2 topic pub --once /semantic_map/prompt std_msgs/msg/String "{data: 'chair'}"
+#   ros2 service call /semantic_map/save std_srvs/srv/Trigger
+#
+# Arguments
+#   cam            topic prefix of the camera. realsense2_camera >= 4.54 uses /camera/camera (default);
+#                  older versions /camera. Check with: ros2 topic list | grep color
+#   max_depth      metres of depth the mapper uses. The D435i gets noisy past ~4 m outdoors
+#   stride         every stride-th pixel (2 at 640x480 is plenty)
+#   python         interpreter for the mapper: default = the nico_clip env if it exists
+#   rtabmap        false = no RTAB-Map (bring your own TF map -> camera_color_optical_frame)
+#   rviz           false = no RViz
+import os
+from pathlib import Path
+
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, OpaqueFunction
+from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+from launch_ros.substitutions import FindPackageShare
+
+REPO = Path(__file__).resolve().parents[2]
+CONDA_PY = Path.home() / "miniconda3" / "envs" / "nico_clip" / "bin" / "python"
+
+
+def mapper(context):
+    cam = LaunchConfiguration("cam").perform(context).rstrip("/")
+    py = LaunchConfiguration("python").perform(context)
+    env = dict(os.environ)
+    if Path(py).is_absolute() and (Path(py).parent.parent / "conda-meta").exists():
+        # conda's own OpenSSL first, or sourcing ROS makes conda's python load the system one and fail
+        lib = Path(py).parent.parent / "lib"
+        env["LD_LIBRARY_PATH"] = f"{lib}:{env.get('LD_LIBRARY_PATH', '')}"
+    env["HF_HUB_OFFLINE"] = env.get("HF_HUB_OFFLINE", "1")         # PE-B weights are already cached
+    args = [py, str(REPO / "tools" / "semantic_mapper.py"), "--ros-args",
+            "-p", f"rgb_topic:={cam}/color/image_raw",
+            "-p", f"depth_topic:={cam}/aligned_depth_to_color/image_raw",
+            "-p", f"info_topic:={cam}/color/camera_info",
+            "-p", "pose_source:=tf", "-p", "map_frame:=map",
+            "-p", f"max_depth:={LaunchConfiguration('max_depth').perform(context)}",
+            "-p", f"stride:={LaunchConfiguration('stride').perform(context)}"]
+    return [ExecuteProcess(cmd=args, env=env, output="screen", name="semantic_mapper")]
+
+
+def rtabmap(context):
+    if LaunchConfiguration("rtabmap").perform(context).lower() not in ("true", "1"):
+        return []
+    cam = LaunchConfiguration("cam").perform(context).rstrip("/")
+    return [IncludeLaunchDescription(
+        PythonLaunchDescriptionSource([FindPackageShare("rtabmap_launch"), "/launch/rtabmap.launch.py"]),
+        launch_arguments={
+            "rtabmap_args": "--delete_db_on_start",
+            "rgb_topic": f"{cam}/color/image_raw",
+            "depth_topic": f"{cam}/aligned_depth_to_color/image_raw",
+            "camera_info_topic": f"{cam}/color/camera_info",
+            "frame_id": "camera_link",
+            "approx_sync": "false",
+            "rgbd_sync": "true",
+            "rtabmap_viz": "false",
+            "rviz": "false",
+        }.items())]
+
+
+def generate_launch_description():
+    return LaunchDescription([
+        DeclareLaunchArgument("cam", default_value="/camera/camera"),
+        DeclareLaunchArgument("max_depth", default_value="4.0"),
+        DeclareLaunchArgument("stride", default_value="2"),
+        DeclareLaunchArgument("python", default_value=str(CONDA_PY) if CONDA_PY.exists() else "python3"),
+        DeclareLaunchArgument("rtabmap", default_value="true"),
+        DeclareLaunchArgument("rviz", default_value="true"),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource([FindPackageShare("realsense2_camera"), "/launch/rs_launch.py"]),
+            launch_arguments={"align_depth.enable": "true", "pointcloud.enable": "false"}.items()),
+        OpaqueFunction(function=rtabmap),
+        OpaqueFunction(function=mapper),
+        ExecuteProcess(cmd=["rviz2", "-d", str(REPO / "config" / "rviz" / "semantic_map.rviz")], output="log",
+                       condition=IfCondition(LaunchConfiguration("rviz"))),
+    ])
