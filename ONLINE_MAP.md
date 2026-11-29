@@ -71,6 +71,22 @@ The pieces, each replaceable:
 - Range: with `max_depth` 10 m the city map came out very sparse. Raise `max_depth` (and `maxDistance` on
   `RGBDPublisher`) and scan with a bigger circle or more laps.
 
+### Tuning the map offline
+The mapper records every keyframe it uses (`<out_dir>/keyframes/kf_*.npz`: rgb, depth, K, pose; `-p record:=false`
+to turn off), and logs per keyframe how much of the depth image was used and why not the rest
+(beyond `max_depth`, no hit, too close). Then try settings without the robot:
+```bash
+L=$(ls -td ~/nico_ws/scenes/live_* | head -1)
+python tools/rebuild_live_map.py $L --max_depth 10 20 30 --stride 4 2 1 --prompt tree
+```
+PE-B runs once per keyframe and every combination reuses it. Each one is saved as
+`$L/rebuild/d<depth>_s<stride>_v<voxel>/` (usable by `unity_grid --source ai` and `prompt_drive --map ai`), and
+`$L/rebuild/compare.png` shows them top-down side by side with the keyframe track.
+
+Point spacing on a surface at depth z is `stride * z / fx`. Unity's 320×240 at 60° has fx ≈ 208 px, so the old
+default stride 4 gave ~19 cm between points at 10 m and ~38 cm at 20 m (sparser than the 0.1 m voxels). The default
+is now stride 2.
+
 ## Real robot / handheld D435i
 
 ```bash

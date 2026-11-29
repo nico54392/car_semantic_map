@@ -23,6 +23,10 @@ Pose
   pose_source = tf     map_frame <- the depth image's frame_id (RealSense optical frame; Unity: see RGBDPublisher)
   pose_source = topic  geometry_msgs/PoseStamped of the camera (OpenCV optical axes) in the map frame
 Keyframes: only when the camera moved >= kf_dist m or turned >= kf_angle deg (and at most every kf_period s).
+Every keyframe that goes into the map is also recorded to <out_dir>/keyframes/ (rgb, depth, K, pose; param
+record:=false to turn off), so the map can be rebuilt offline with other settings (max_depth, stride, voxel,
+backbone) without the robot: python tools/rebuild_live_map.py <out_dir> --max_depth 10 20 30
+The log line per keyframe says how much of the depth image was used and why the rest wasn't.
 Run it in the nico_clip env with ROS sourced (needs torch + open_clip for PE-B).
 """
 import math, queue, sys, threading, time
@@ -113,8 +117,10 @@ class SemanticMapper(Node):
         self.map_frame = P("map_frame", "map")
         self.backbone = P("backbone", "pe-b")
         self.voxel = P("voxel", 0.1)
-        self.max_depth = P("max_depth", 5.0)                   # D435i: ~4-6 m usable outdoors
-        self.stride = P("stride", 4)                           # use every stride-th pixel
+        self.max_depth = P("max_depth", 5.0)                   # D435i: ~4-6 m usable outdoors; Unity: 20+
+        self.stride = P("stride", 2)                           # every stride-th pixel. Point spacing at depth z is
+                                                               # stride*z/fx: stride 4 at 320x240 = 19 cm at 10 m
+        self.record = P("record", True)                        # keyframes -> <out_dir>/keyframes/ for offline rebuilds
         self.kf_dist = P("kf_dist", 0.3)
         self.kf_angle = P("kf_angle", 15.0)
         self.kf_period = P("kf_period", 0.5)
@@ -134,6 +140,7 @@ class SemanticMapper(Node):
         self.last_kf, self.t_last_kf, self.cam_pose = None, 0.0, None
         self.dirty, self.score_key, self.scores, self.msgs = True, None, None, None
         self.warned = set()
+        self.n_rec = 0                                         # recorded keyframes (keeps counting across clear)
 
         self.tf = Buffer(); TransformListener(self.tf, self)
         if self.pose_source == "topic":
@@ -240,8 +247,16 @@ class SemanticMapper(Node):
             with self.lock:
                 n = self.map.insert(rgb, depth, K, T, features=feats)
                 self.dirty = True
-            self.get_logger().info(f"keyframe {len(self.map.keyframes)}: +{n} pts, {self.map.n} voxels, "
-                                   f"{time.time() - t0:.2f} s")
+                k = len(self.map.keyframes)
+            if self.record:
+                try:
+                    save_keyframe(Path(self.out_dir) / "keyframes", self.n_rec, rgb, depth, K, T)
+                    self.n_rec += 1
+                except Exception as e:
+                    if "rec" not in self.warned:
+                        self.warned.add("rec"); self.get_logger().warn(f"could not record keyframes: {e}")
+            self.get_logger().info(f"keyframe {k}: +{n} pts, {self.map.n} voxels, {time.time() - t0:.2f} s | "
+                                   + depth_report(depth, self.map.min_depth, self.max_depth))
 
     # ---- output
     def publish(self):
@@ -283,7 +298,9 @@ class SemanticMapper(Node):
     def srv_save(self, req, res):
         with self.lock:
             out = self.map.save(self.out_dir)
-        res.success, res.message = True, f"saved {out} ({self.map.n} voxels). Use: python tools/prompt_drive.py {Path(out).parent} --map ai"
+        res.success, res.message = True, (f"saved {out} ({self.map.n} voxels, {len(self.map.keyframes)} keyframes"
+                                          + (", recorded in keyframes/" if self.record else "")
+                                          + f"). Use: python tools/prompt_drive.py {Path(out).parent} --map ai")
         self.get_logger().info(res.message)
         return res
 
@@ -294,6 +311,26 @@ class SemanticMapper(Node):
             self.last_kf, self.dirty = None, True
         res.success, res.message = True, "map cleared"
         return res
+
+
+def depth_report(depth, dmin, dmax):
+    """one line: where the depth pixels went. 'no hit' = 0/NaN (Unity: ray hit no collider or past maxDistance)"""
+    d = np.asarray(depth, float)
+    n = d.size
+    nohit = ~np.isfinite(d) | (d <= 0)
+    near = ~nohit & (d <= dmin)
+    far = ~nohit & (d >= dmax)
+    used = ~nohit & ~near & ~far
+    med = f"{np.median(d[used]):.1f}" if used.any() else "-"
+    p95 = f"{np.percentile(d[~nohit], 95):.1f}" if (~nohit).any() else "-"
+    return (f"depth used {used.sum() / n:.0%} (median {med} m), beyond max_depth {far.sum() / n:.0%}, "
+            f"no hit {nohit.sum() / n:.0%}, too close {near.sum() / n:.0%}, 95th pct of hits {p95} m")
+
+
+def save_keyframe(folder, i, rgb, depth, K, T):
+    folder.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(folder / f"kf_{i:04d}.npz", rgb=rgb, depth=np.asarray(depth, np.float32),
+                        K=np.asarray(K, float), T_world_cam=np.asarray(T, float))
 
 
 def main():
