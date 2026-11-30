@@ -105,10 +105,17 @@ This is stage 01's third "Done when": does the robot's own embedding map beat a 
    python tools/scene_eval.py compare $L/scene # table + report.md + top-down comparison
    ```
    Any rebuild can be scored too: `live_to_scene.py $L --map $L/rebuild/d20_s2_v0.1/embedded_map.npz`.
-4. Labels baseline: run SAM3 on `$L/scene/views/*_rgb.png` with `$L/scene/sam3_prompts.json` (class id ->
-   prompts), one png per view with the class id per pixel (`000000.png`, ...), then
-   `python tools/scene_eval.py fuse-labels $L/scene --labels <png dir> --name sam3_vote` and `compare` again.
-   Same voxels, same GT, so the rows compare directly.
+4. Labels baseline (SAM3 masks, majority vote per voxel). SAM3 has its own env on the 4060 Ti
+   (`/data/envs/sam3`, weights in `/data/sam3_weights`):
+   ```bash
+   conda activate /data/envs/sam3
+   python tools/sam3_labels.py $L/scene          # -> $L/scene/sam3_labels/000000.png ... (class id per pixel)
+   conda activate nico_clip
+   python tools/scene_eval.py fuse-labels $L/scene --labels $L/scene/sam3_labels --name sam3_vote
+   python tools/scene_eval.py compare $L/scene
+   ```
+   Same voxels, same GT, so the rows compare directly. All ontology classes compete, like for the live map
+   (`--only-present` restricts to GT classes: faster but optimistic). `--soft` keeps per-class scores.
 
 Synthetic end-to-end check (fake features): live map 0.97 accuracy, GT label images fused 1.00, majority 0.63;
 the convention check agrees 100% between views and map, so frames and stamps line up.
