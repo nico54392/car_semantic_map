@@ -30,7 +30,7 @@ class Scan(Node):
         self.a = a
         self.cmd = self.create_publisher(Twist, a.cmd_vel_topic, 10)
         self.create_subscription(Odometry, a.odom_topic, self.on_odom, qos_profile_sensor_data)
-        self.yaw, self.turned, self.t_odom = None, 0.0, 0.0
+        self.yaw, self.turned, self.t_odom, self.net, self.glitches, self.streak = None, 0.0, 0.0, 0.0, 0, 0
         if a.radius > 0:
             self.v, self.w = a.v, a.v / a.radius * (1 if a.direction == "left" else -1)
         else:
@@ -44,12 +44,24 @@ class Scan(Node):
 
     def on_odom(self, m):
         y = yaw_of(m.pose.pose.orientation)
+        now = time.time()
         if self.yaw is None:
             self.get_logger().info("odometry OK, driving (laps count from here)")
         else:
             d = (y - self.yaw + math.pi) % (2 * math.pi) - math.pi
-            self.turned += abs(d)
-        self.yaw, self.t_odom = y, time.time()
+            dt = max(now - self.t_odom, 1e-3)
+            if abs(d) / dt > 3 * max(abs(self.w), 0.2) + 1.0 and self.streak < 5:   # faster than it can turn: glitch
+                self.glitches += 1; self.streak += 1
+                if self.glitches in (1, 10, 100):
+                    self.get_logger().warn(f"ignoring heading jump of {math.degrees(d):.0f} deg in {dt:.2f} s "
+                                           f"({self.glitches} so far): odometry heading is noisy")
+                self.t_odom = now                                     # odometry is alive, heading kept
+                return
+            else:
+                self.streak = 0
+                self.net += d                                         # signed: wobble cancels out
+                self.turned = abs(self.net)
+        self.yaw, self.t_odom = y, now
 
     def tick(self):
         if self.done:
