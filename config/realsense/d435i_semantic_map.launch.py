@@ -28,6 +28,7 @@
 #   profile        colour + depth resolution/fps, default 640x480x30 (what RTAB-Map setups use; HD only adds lag).
 #                  "" = the driver's own defaults
 #   voxel          map resolution in m (default 0.04, indoors)
+#   odom_args      RTAB-Map odometry parameters (default: handheld-friendly, see the DeclareLaunchArgument)
 #   viz            true = RTAB-Map's own viewer (turns red when tracking is lost: point back until it recovers)
 #   usb2           true = camera on a USB 2 port (lsusb -t shows 480M): 640x480 at 15 fps for depth + colour,
 #                  the most USB 2 carries for both at once. Default false = the driver's own (USB 3) profiles
@@ -107,6 +108,7 @@ def rtabmap(context):
         PythonLaunchDescriptionSource([FindPackageShare("rtabmap_launch"), "/launch/rtabmap.launch.py"]),
         launch_arguments={
             "rtabmap_args": "--delete_db_on_start",
+            "odom_args": LaunchConfiguration("odom_args").perform(context),
             "rgb_topic": f"{cam}/color/image_raw",
             "depth_topic": f"{cam}/aligned_depth_to_color/image_raw",
             "camera_info_topic": f"{cam}/color/camera_info",
@@ -132,6 +134,8 @@ def generate_launch_description():
         DeclareLaunchArgument("voxel", default_value="0.04"),
         DeclareLaunchArgument("profile", default_value="640x480x30"),
         DeclareLaunchArgument("viz", default_value="false"),
+        # handheld-friendly visual odometry: keep tracking with fewer matches, more features to match from
+        DeclareLaunchArgument("odom_args", default_value="--Vis/MaxFeatures 1000 --Vis/MinInliers 12 --OdomF2M/MaxSize 2000"),
         DeclareLaunchArgument("kf_angle", default_value="15.0"),
         DeclareLaunchArgument("kf_dist", default_value="0.3"),
         DeclareLaunchArgument("kf_period", default_value="0.5"),
