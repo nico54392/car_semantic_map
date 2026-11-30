@@ -19,6 +19,8 @@
 #   python         interpreter for the mapper: default = the nico_clip env if it exists
 #   rtabmap        false = no RTAB-Map (bring your own TF map -> camera_color_optical_frame)
 #   rviz           false = no RViz
+#   usb2           true = camera on a USB 2 port (lsusb -t shows 480M): 640x480 at 15 fps for depth + colour,
+#                  the most USB 2 carries for both at once. Default false = the driver's own (USB 3) profiles
 import os
 from pathlib import Path
 
@@ -52,6 +54,19 @@ def mapper(context):
     return [ExecuteProcess(cmd=args, env=env, output="screen", name="semantic_mapper")]
 
 
+def camera(context):
+    args = {"align_depth.enable": "true", "pointcloud.enable": "false"}
+    if LaunchConfiguration("usb2").perform(context).lower() in ("true", "1"):
+        p = "640x480x15"
+        # newer realsense2_camera (>= 4.54) and older parameter names; the one it doesn't know is ignored
+        args.update({"depth_module.depth_profile": p, "rgb_camera.color_profile": p,
+                     "depth_module.profile": p, "rgb_camera.profile": p,
+                     "enable_gyro": "false", "enable_accel": "false"})
+    return [IncludeLaunchDescription(
+        PythonLaunchDescriptionSource([FindPackageShare("realsense2_camera"), "/launch/rs_launch.py"]),
+        launch_arguments=args.items())]
+
+
 def rtabmap(context):
     if LaunchConfiguration("rtabmap").perform(context).lower() not in ("true", "1"):
         return []
@@ -79,9 +94,8 @@ def generate_launch_description():
         DeclareLaunchArgument("python", default_value=str(CONDA_PY) if CONDA_PY.exists() else "python3"),
         DeclareLaunchArgument("rtabmap", default_value="true"),
         DeclareLaunchArgument("rviz", default_value="true"),
-        IncludeLaunchDescription(
-            PythonLaunchDescriptionSource([FindPackageShare("realsense2_camera"), "/launch/rs_launch.py"]),
-            launch_arguments={"align_depth.enable": "true", "pointcloud.enable": "false"}.items()),
+        DeclareLaunchArgument("usb2", default_value="false"),
+        OpaqueFunction(function=camera),
         OpaqueFunction(function=rtabmap),
         OpaqueFunction(function=mapper),
         ExecuteProcess(cmd=["rviz2", "-d", str(REPO / "config" / "rviz" / "semantic_map.rviz")], output="log",
