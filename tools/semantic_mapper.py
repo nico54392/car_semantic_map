@@ -120,7 +120,14 @@ def make_cloud(points, intensity, colors, frame, stamp=None):
 class SemanticMapper(Node):
     def __init__(self):
         super().__init__("semantic_mapper")
-        P = lambda n, d: self.declare_parameter(n, d).value
+        from rcl_interfaces.msg import ParameterDescriptor
+
+        def P(n, d):
+            """declare a parameter; numbers accept int or float (max_depth:=4 and :=4.0 both work)"""
+            if isinstance(d, (int, float)) and not isinstance(d, bool):
+                v = self.declare_parameter(n, d, ParameterDescriptor(dynamic_typing=True)).value
+                return type(d)(v)
+            return self.declare_parameter(n, d).value
         self.rgb_topic = P("rgb_topic", "/camera/color/image_raw")
         self.depth_topic = P("depth_topic", "/camera/depth/image_raw")
         self.info_topic = P("info_topic", "/camera/color/camera_info")
