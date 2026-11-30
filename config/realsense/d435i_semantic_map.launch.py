@@ -73,7 +73,7 @@ def on(name, context):
 
 
 def camera(context):
-    args = {"align_depth.enable": "true", "pointcloud.enable": "false", "initial_reset": "true",
+    args = {"align_depth.enable": "true", "pointcloud.enable": "false", "initial_reset": LaunchConfiguration("initial_reset").perform(context),
             "spatial_filter.enable": "true", "temporal_filter.enable": "true"}
     p = "640x480x15" if on("usb2", context) else LaunchConfiguration("profile").perform(context)
     if p:
@@ -134,6 +134,7 @@ def generate_launch_description():
         DeclareLaunchArgument("voxel", default_value="0.04"),
         DeclareLaunchArgument("profile", default_value="640x480x30"),
         DeclareLaunchArgument("viz", default_value="false"),
+        DeclareLaunchArgument("initial_reset", default_value="false"),   # true = hardware reset at start (stuck camera)
         # handheld-friendly visual odometry: keep tracking with fewer matches, more features to match from
         DeclareLaunchArgument("odom_args", default_value="--Vis/MaxFeatures 1000 --Vis/MinInliers 12 --OdomF2M/MaxSize 2000"),
         DeclareLaunchArgument("kf_angle", default_value="15.0"),
