@@ -6,7 +6,7 @@
 #   ros2 launch config/realsense/d435i_semantic_map.launch.py
 #   ros2 launch config/realsense/d435i_semantic_map.launch.py max_depth:=3.0 rviz:=false
 #
-# Needs: sudo apt install ros-humble-realsense2-camera ros-humble-rtabmap-ros
+# Needs: sudo apt install ros-humble-realsense2-camera ros-humble-rtabmap-ros ros-humble-imu-filter-madgwick
 # Prompts, threshold, save: same as Unity (see ONLINE_MAP.md), e.g.
 #   ros2 topic pub --once /semantic_map/prompt std_msgs/msg/String "{data: 'chair'}"
 #   ros2 service call /semantic_map/save std_srvs/srv/Trigger
@@ -22,6 +22,12 @@
 #   kf_angle, kf_dist, kf_period, kf_still   when a frame becomes a keyframe (deg, m, s, s; kf_still 0 = off)
 #   weight         pixel | view | view_depth: how views are fused (see car_semantic_map/online_map.py)
 #   max_weight     forget beyond ~this many views per voxel (0 = never)
+#   imu            true = visual-inertial: the D435i's gyro + accel -> Madgwick filter -> RTAB-Map. Much more robust
+#                  to fast turns and picking the camera up. Needs camera firmware >= 5.16 (older firmware can go
+#                  into a USB reset loop when the IMU starts; the launch log prints "Device FW version")
+#   profile        colour + depth resolution/fps, default 640x480x30 (what RTAB-Map setups use; HD only adds lag).
+#                  "" = the driver's own defaults
+#   viz            true = RTAB-Map's own viewer (turns red when tracking is lost: point back until it recovers)
 #   usb2           true = camera on a USB 2 port (lsusb -t shows 480M): 640x480 at 15 fps for depth + colour,
 #                  the most USB 2 carries for both at once. Default false = the driver's own (USB 3) profiles
 import os
@@ -60,17 +66,36 @@ def mapper(context):
     return [ExecuteProcess(cmd=args, env=env, output="screen", name="semantic_mapper")]
 
 
+def on(name, context):
+    return LaunchConfiguration(name).perform(context).lower() in ("true", "1")
+
+
 def camera(context):
-    args = {"align_depth.enable": "true", "pointcloud.enable": "false"}
-    if LaunchConfiguration("usb2").perform(context).lower() in ("true", "1"):
-        p = "640x480x15"
+    args = {"align_depth.enable": "true", "pointcloud.enable": "false", "initial_reset": "true",
+            "spatial_filter.enable": "true", "temporal_filter.enable": "true"}
+    p = "640x480x15" if on("usb2", context) else LaunchConfiguration("profile").perform(context)
+    if p:
         # newer realsense2_camera (>= 4.54) and older parameter names; the one it doesn't know is ignored
         args.update({"depth_module.depth_profile": p, "rgb_camera.color_profile": p,
-                     "depth_module.profile": p, "rgb_camera.profile": p,
-                     "enable_gyro": "false", "enable_accel": "false"})
+                     "depth_module.profile": p, "rgb_camera.profile": p})
+    if on("imu", context) and not on("usb2", context):
+        args.update({"enable_gyro": "true", "enable_accel": "true", "unite_imu_method": "2"})
+    else:
+        args.update({"enable_gyro": "false", "enable_accel": "false"})
     return [IncludeLaunchDescription(
         PythonLaunchDescriptionSource([FindPackageShare("realsense2_camera"), "/launch/rs_launch.py"]),
         launch_arguments=args.items())]
+
+
+def imu_filter(context):
+    """raw gyro + accel -> orientation (what RTAB-Map wants on its imu topic)"""
+    if not on("imu", context) or not on("rtabmap", context):
+        return []
+    from launch_ros.actions import Node
+    cam = LaunchConfiguration("cam").perform(context).rstrip("/")
+    return [Node(package="imu_filter_madgwick", executable="imu_filter_madgwick_node", name="imu_filter",
+                 output="screen", parameters=[{"use_mag": False, "publish_tf": False, "world_frame": "enu"}],
+                 remappings=[("imu/data_raw", f"{cam}/imu"), ("imu/data", "/rtabmap/imu")])]
 
 
 def rtabmap(context):
@@ -87,8 +112,9 @@ def rtabmap(context):
             "frame_id": "camera_link",
             "approx_sync": "false",
             "rgbd_sync": "true",
-            "rtabmap_viz": "false",
+            "rtabmap_viz": "true" if on("viz", context) else "false",
             "rviz": "false",
+            **({"imu_topic": "/rtabmap/imu", "wait_imu_to_init": "true"} if on("imu", context) else {}),
         }.items())]
 
 
@@ -101,6 +127,9 @@ def generate_launch_description():
         DeclareLaunchArgument("rtabmap", default_value="true"),
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument("usb2", default_value="false"),
+        DeclareLaunchArgument("imu", default_value="false"),
+        DeclareLaunchArgument("profile", default_value="640x480x30"),
+        DeclareLaunchArgument("viz", default_value="false"),
         DeclareLaunchArgument("kf_angle", default_value="15.0"),
         DeclareLaunchArgument("kf_dist", default_value="0.3"),
         DeclareLaunchArgument("kf_period", default_value="0.5"),
@@ -108,6 +137,7 @@ def generate_launch_description():
         DeclareLaunchArgument("weight", default_value="pixel"),
         DeclareLaunchArgument("max_weight", default_value="0.0"),
         OpaqueFunction(function=camera),
+        OpaqueFunction(function=imu_filter),
         OpaqueFunction(function=rtabmap),
         OpaqueFunction(function=mapper),
         ExecuteProcess(cmd=["rviz2", "-d", str(REPO / "config" / "rviz" / "semantic_map.rviz")], output="log",
