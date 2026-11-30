@@ -62,6 +62,10 @@ class Scan(Node):
         if self.turned >= self.goal or time.time() - self.t0 > self.a.timeout:
             self.stop(f"done: turned {math.degrees(self.turned):.0f} deg in {time.time() - self.t0:.0f} s")
             return
+        if time.time() - getattr(self, "t_log", 0) > 5:
+            self.t_log = time.time()
+            self.get_logger().info(f"turned {math.degrees(self.turned):.0f} / {math.degrees(self.goal):.0f} deg"
+                                   + (" (odometry stale, holding)" if stale else ""))
         tw = Twist()
         if not stale:
             tw.linear.x, tw.angular.z = float(self.v), float(self.w)
