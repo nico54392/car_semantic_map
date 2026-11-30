@@ -6,8 +6,18 @@ tools/semantic_mapper.py wraps it in a node, and the same class works on recorde
 Per keyframe:
   rgb -> feature extractor (PE-B by default, clip_features.make_extractor) -> [C,h,w] patch features
   depth + K + T_world_cam -> 3D points (every `stride`-th pixel, within max_depth)
-  each point takes the feature of the patch it falls in -> voxel hash (voxel m): running sum of
-  features, colour and position, plus a count.
+  each point takes the feature of the patch it falls in -> voxel hash (voxel m): weighted running sum of
+  features, colour and position, plus a sample count.
+
+How views are weighted (`weight`):
+  pixel       every pixel sample counts 1 (original behaviour: close-up views, which cover a voxel with
+              many pixels, dominate by sheer numbers)
+  view        each keyframe counts 1 per voxel it sees (its samples in that voxel are averaged first)
+  view_depth  like view, times min(1, 1 m / depth): a voxel seen from 5 m counts 0.2 of one seen from 1 m,
+              since far away it's a couple of 16 px patches
+Forgetting (`max_weight`, 0 = off): once a voxel's accumulated weight passes this, its sums are scaled down so
+the total stays at max_weight, i.e. an exponential moving average over roughly the last max_weight views
+(with view / view_depth). Lets the map catch up with things that moved, at the cost of a bit more noise.
 
 Conventions (same as SceneCapture.cs / scene_io.py, and what a RealSense gives after alignment):
   depth[v,u] = metric z-depth along the camera axis, 0/NaN = no data
@@ -37,7 +47,11 @@ def to_np(x):
 
 class OnlineEmbeddingMap:
     def __init__(self, extractor=None, backbone="pe-b", voxel=0.1, max_depth=5.0, min_depth=0.2,
-                 stride=4, ontology=ROOT / "config" / "ontology.json", temperature=100.0, synonym=0.85):
+                 stride=4, ontology=ROOT / "config" / "ontology.json", temperature=100.0, synonym=0.85,
+                 weight="pixel", max_weight=0.0):
+        if weight not in ("pixel", "view", "view_depth"):
+            raise ValueError(f"weight must be pixel, view or view_depth, not {weight!r}")
+        self.weight, self.max_weight = weight, float(max_weight or 0.0)
         self.backbone, self.voxel = backbone, voxel
         self.max_depth, self.min_depth, self.stride = max_depth, min_depth, stride
         self.T, self.synonym = temperature, synonym
@@ -48,6 +62,7 @@ class OnlineEmbeddingMap:
         self.csum = np.zeros((0, 3), np.float32)
         self.psum = np.zeros((0, 3), np.float64)
         self.count = np.zeros(0, np.int32)
+        self.wsum = np.zeros(0, np.float64)  # accumulated weight (= count in pixel mode without forgetting)
         self.lsum = None                      # optional GT label votes (N, L) for evaluation
         self.n = 0
         self.keyframes = []                   # T_world_cam of every inserted keyframe
@@ -60,10 +75,10 @@ class OnlineEmbeddingMap:
             return
         new = max(need, int(cap * 1.5) + 1024)
         f = np.zeros((new, C), np.float32); c = np.zeros((new, 3), np.float32)
-        p = np.zeros((new, 3), np.float64); k = np.zeros(new, np.int32)
+        p = np.zeros((new, 3), np.float64); k = np.zeros(new, np.int32); w = np.zeros(new, np.float64)
         if cap:
-            f[:cap], c[:cap], p[:cap], k[:cap] = self.fsum, self.csum, self.psum, self.count
-        self.fsum, self.csum, self.psum, self.count = f, c, p, k
+            f[:cap], c[:cap], p[:cap], k[:cap], w[:cap] = self.fsum, self.csum, self.psum, self.count, self.wsum
+        self.fsum, self.csum, self.psum, self.count, self.wsum = f, c, p, k, w
         if self.lsum is not None:
             l2 = np.zeros((new, self.lsum.shape[1]), np.float32); l2[:cap] = self.lsum; self.lsum = l2
 
@@ -78,7 +93,7 @@ class OnlineEmbeddingMap:
         y = (v - K[1, 2]) / K[1, 1] * z
         pc = np.stack([x, y, z, np.ones_like(z)], 1)
         pw = (np.asarray(T_world_cam) @ pc.T).T[:, :3]
-        return pw, u.astype(int), v.astype(int)
+        return pw, u.astype(int), v.astype(int), z
 
     def insert(self, rgb, depth, K, T_world_cam, features=None, labels=None, n_labels=None):
         """Add one keyframe. rgb HxWx3 uint8, depth HxW metres (same size as rgb, i.e. aligned).
@@ -89,7 +104,7 @@ class OnlineEmbeddingMap:
             features = to_np(f)
         C, h, w = features.shape
         H, W = depth.shape
-        pw, u, v = self.backproject(depth, K, T_world_cam)
+        pw, u, v, z = self.backproject(depth, K, T_world_cam)
         if len(pw) == 0:
             return 0
         fu = np.clip((u * w) // W, 0, w - 1); fv = np.clip((v * h) // H, 0, h - 1)
@@ -109,10 +124,28 @@ class OnlineEmbeddingMap:
             self.lsum = np.zeros((0 if self.fsum is None else len(self.fsum), n_labels or 256), np.float32)
         self._grow(self.n, C)
         r = rows[inv]
-        np.add.at(self.fsum, r, feat)
-        np.add.at(self.csum, r, col)
-        np.add.at(self.psum, r, pw)
+        if self.weight == "pixel":
+            ws = np.ones(len(r))
+        else:                                               # one view = one vote per voxel
+            nvox = np.bincount(inv, minlength=len(uk)).astype(np.float64)
+            wv = np.ones(len(uk))
+            if self.weight == "view_depth":
+                zmean = np.bincount(inv, z, minlength=len(uk)) / nvox
+                wv = np.minimum(1.0, 1.0 / np.maximum(zmean, 1e-3))
+            ws = (wv / nvox)[inv]
+        np.add.at(self.fsum, r, feat * ws[:, None].astype(np.float32))
+        np.add.at(self.csum, r, col * ws[:, None].astype(np.float32))
+        np.add.at(self.psum, r, pw * ws[:, None])
+        np.add.at(self.wsum, r, ws)
         np.add.at(self.count, r, 1)
+        if self.max_weight > 0:                             # forget: keep each voxel's weight <= max_weight
+            over = rows[self.wsum[rows] > self.max_weight]
+            if len(over):
+                k = (self.max_weight / self.wsum[over])
+                self.fsum[over] *= k[:, None].astype(np.float32)
+                self.csum[over] *= k[:, None].astype(np.float32)
+                self.psum[over] *= k[:, None]
+                self.wsum[over] = self.max_weight
         if labels is not None:
             lab = labels[v, u].astype(int)
             ok = (lab >= 0) & (lab < self.lsum.shape[1])
@@ -124,11 +157,11 @@ class OnlineEmbeddingMap:
     # ------------------------------------------------------------------ reading
     @property
     def points(self):
-        return (self.psum[:self.n] / np.maximum(self.count[:self.n, None], 1)).astype(np.float32)
+        return (self.psum[:self.n] / np.maximum(self.wsum[:self.n, None], 1e-9)).astype(np.float32)
 
     @property
     def colors(self):
-        return (self.csum[:self.n] / np.maximum(self.count[:self.n, None], 1)).clip(0, 255).astype(np.uint8)
+        return (self.csum[:self.n] / np.maximum(self.wsum[:self.n, None], 1e-9)).clip(0, 255).astype(np.uint8)
 
     @property
     def features(self):
@@ -181,5 +214,6 @@ class OnlineEmbeddingMap:
         extra = {} if self.lsum is None else {"gt_labels": self.gt_labels()}
         np.savez_compressed(out / "embedded_map.npz", points=self.points, feat=self.features.astype(np.float16),
                             count=self.count[:self.n].copy(), colors=self.colors, backbone=self.backbone,
-                            variant="plain", voxel=self.voxel, keyframes=np.array(self.keyframes), **extra)
+                            variant="plain", voxel=self.voxel, keyframes=np.array(self.keyframes),
+                            weight=self.weight, max_weight=self.max_weight, **extra)
         return out / "embedded_map.npz"

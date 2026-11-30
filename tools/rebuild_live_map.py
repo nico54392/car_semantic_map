@@ -9,8 +9,9 @@ PE-B runs once per keyframe; every combination of settings reuses those features
     python tools/rebuild_live_map.py $L                                   # depth report per keyframe + one map
     python tools/rebuild_live_map.py $L --max_depth 10 20 30 --stride 4 2 1
     python tools/rebuild_live_map.py $L --max_depth 20 --prompt tree      # also: how many points match "tree"
+    python tools/rebuild_live_map.py $L --weight pixel view view_depth --max_weight 0 20   # how views are fused
 
-Each setting is written to <live folder>/rebuild/d<max_depth>_s<stride>_v<voxel>/embedded_map.npz, a folder that
+Each setting is written to <live folder>/rebuild/d<max_depth>_s<stride>_v<voxel>[_<weight>][_f<max_weight>]/embedded_map.npz, a folder that
 unity_grid.py --source ai and prompt_drive.py --map ai take like any live map. compare.png = top-down views
 side by side (true colour) with the keyframe track.
 """
@@ -57,6 +58,8 @@ def main():
     ap.add_argument("--stride", type=int, nargs="+", default=[2])
     ap.add_argument("--voxel", type=float, nargs="+", default=[0.1])
     ap.add_argument("--min_depth", type=float, default=0.2)
+    ap.add_argument("--weight", nargs="+", default=["pixel"], choices=["pixel", "view", "view_depth"])
+    ap.add_argument("--max_weight", type=float, nargs="+", default=[0.0], help="forgetting cap, 0 = off")
     ap.add_argument("--backbone", default="pe-b")
     ap.add_argument("--weights", default=None)
     ap.add_argument("--prompt", default=None, help="also report how many points score >= --threshold")
@@ -98,15 +101,16 @@ def main():
     print(f"features: {time.time() - t0:.1f} s for {len(kfs)} keyframes")
 
     results = []
-    for md, st, vx in itertools.product(a.max_depth, a.stride, a.voxel):
-        m = OnlineEmbeddingMap(ex, backbone=a.backbone, voxel=vx, max_depth=md, min_depth=a.min_depth, stride=st)
+    for md, st, vx, wt, mw in itertools.product(a.max_depth, a.stride, a.voxel, a.weight, a.max_weight):
+        m = OnlineEmbeddingMap(ex, backbone=a.backbone, voxel=vx, max_depth=md, min_depth=a.min_depth, stride=st,
+                               weight=wt, max_weight=mw)
         for k, f in zip(kfs, feats):
             m.insert(k["rgb"], k["depth"], k["K"], k["T_world_cam"], features=f)
         pts = m.points
         area, ext = coverage(pts)
         dist = np.linalg.norm(pts[:, :2][:, None] - track[None, :, :2], axis=2).min(1) if len(pts) else np.zeros(0)
-        tag = f"d{md:g}_s{st}_v{vx:g}"
-        line = (f"{tag:>16}: {m.n:>7} voxels, covers {area:>6.0f} m2, extent {ext[0]:.0f} x {ext[1]:.0f} m, "
+        tag = f"d{md:g}_s{st}_v{vx:g}" + ("" if wt == "pixel" else f"_{wt}") + (f"_f{mw:g}" if mw > 0 else "")
+        line = (f"{tag:>26}: {m.n:>7} voxels, covers {area:>6.0f} m2, extent {ext[0]:.0f} x {ext[1]:.0f} m, "
                 f"farthest point {dist.max() if len(dist) else 0:.1f} m from the track")
         if a.prompt:
             sc, dropped = m.score(a.prompt, "prob")

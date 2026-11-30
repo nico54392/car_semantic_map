@@ -137,6 +137,9 @@ class SemanticMapper(Node):
         self.kf_dist = P("kf_dist", 0.3)
         self.kf_angle = P("kf_angle", 15.0)
         self.kf_period = P("kf_period", 0.5)
+        self.kf_still = P("kf_still", 0.0)                     # s: also take a keyframe when NOT moving, this often (0 = off)
+        self.weight = P("weight", "pixel")                     # pixel | view | view_depth (see online_map.py)
+        self.max_weight = P("max_weight", 0.0)                 # forget beyond ~this many views per voxel (0 = never)
         self.prompt = P("prompt", "")
         self.threshold = P("threshold", 0.5)
         self.mode = P("mode", "prob")                          # prob | cosine
@@ -147,7 +150,8 @@ class SemanticMapper(Node):
         self.get_logger().info(f"loading {self.backbone} ...")
         from car_semantic_map.clip_features import make_extractor
         self.map = OnlineEmbeddingMap(make_extractor(self.backbone), backbone=self.backbone, voxel=self.voxel,
-                                      max_depth=self.max_depth, stride=self.stride)
+                                      max_depth=self.max_depth, stride=self.stride,
+                                      weight=self.weight, max_weight=self.max_weight)
         self.lock = threading.Lock()
         self.jobs = queue.Queue(maxsize=1)                     # newest keyframe only; PE-B runs in a worker
         self.last_kf, self.t_last_kf, self.cam_pose = None, 0.0, None
@@ -241,7 +245,7 @@ class SemanticMapper(Node):
         if self.last_kf is not None:
             d = np.linalg.norm(T[:3, 3] - self.last_kf[:3, 3])
             ang = math.degrees(math.acos(np.clip((np.trace(self.last_kf[:3, :3].T @ T[:3, :3]) - 1) / 2, -1, 1)))
-            if d < self.kf_dist and ang < self.kf_angle:
+            if d < self.kf_dist and ang < self.kf_angle and not (self.kf_still > 0 and now - self.t_last_kf >= self.kf_still):
                 return
         try:
             rgb, depth = image_to_numpy(rgb_msg), image_to_numpy(depth_msg)
@@ -348,7 +352,8 @@ class SemanticMapper(Node):
     def srv_clear(self, req, res):
         with self.lock:
             self.map = OnlineEmbeddingMap(self.map.ex, backbone=self.backbone, voxel=self.voxel,
-                                          max_depth=self.max_depth, stride=self.stride)
+                                          max_depth=self.max_depth, stride=self.stride,
+                                      weight=self.weight, max_weight=self.max_weight)
             self.last_kf, self.dirty = None, True
         res.success, res.message = True, "map cleared"
         return res

@@ -83,6 +83,14 @@ PE-B runs once per keyframe and every combination reuses it. Each one is saved a
 `$L/rebuild/d<depth>_s<stride>_v<voxel>/` (usable by `unity_grid --source ai` and `prompt_drive --map ai`), and
 `$L/rebuild/compare.png` shows them top-down side by side with the keyframe track.
 
+Fusion settings can be compared on one recording too, and scored against Unity GT in one table (same voxels,
+one row per setting):
+```bash
+python tools/rebuild_live_map.py $L --max_depth 20 --weight pixel view view_depth --max_weight 0 20
+for m in $L/rebuild/*/embedded_map.npz; do python tools/live_to_scene.py $L --map $m; done
+python tools/scene_eval.py compare $L/scene
+```
+
 Point spacing on a surface at depth z is `stride * z / fx`. Unity's 320×240 at 60° has fx ≈ 208 px, so the old
 default stride 4 gave ~19 cm between points at 10 m and ~38 cm at 20 m (sparser than the 0.1 m voxels). The default
 is now stride 2.
@@ -158,6 +166,9 @@ Notes
 | `stride` | 2 | every 2nd pixel. Point spacing at depth z is stride·z/fx |
 | `record` | true | keyframes to `<out_dir>/keyframes/` for `rebuild_live_map.py` / `live_to_scene.py` |
 | `labels_topic` | "" | Unity GT class image (`/camera/labels/image_raw`), for scoring |
+| `weight` | pixel | how views are fused: `pixel` (every pixel counts), `view` (each keyframe counts once per voxel), `view_depth` (view × min(1, 1 m / depth): close views count more) |
+| `max_weight` | 0 | forget: keep each voxel to roughly the last N views (use with `view`/`view_depth`); 0 = never forget |
+| `kf_still` | 0 | also take a keyframe every N s while NOT moving (extra averaging); 0 = off |
 | `kf_dist` / `kf_angle` / `kf_period` | 0.3 m / 15° / 0.5 s | when a frame becomes a keyframe |
 | `prompt` / `threshold` | "" / 0.5 | what to look for, and what counts as a match |
 | `mode` | prob | `prob` = P(prompt beats every ontology class); `cosine` = raw similarity |

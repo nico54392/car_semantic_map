@@ -116,7 +116,17 @@ def main():
     names = {classes.get(int(c), str(c)): int(n) for c, n in zip(*np.unique(gt, return_counts=True))}
     print("GT voxels per class:", dict(sorted(names.items(), key=lambda kv: -kv[1])))
 
+    # one scene per set of voxels: rebuilds that only change the fusion (weight / max_weight) share the voxels
+    # of the scene already there and just add a prediction row; a rebuild with other voxels gets its own scene
+    tag = mp.parent.name if mp.parent.parent.name == "rebuild" else ""
     out = folder / "scene"
+    if (out / "map.ply").exists():
+        from car_semantic_map.scene_io import read_ply_ascii
+        old_pts, _ = read_ply_ascii(out / "map.ply")
+        same = len(old_pts) == len(pts) and np.abs(old_pts - pts).max() < voxel   # same voxels, same order
+        if not same and tag:
+            out = mp.parent / "scene"
+            print(f"other voxels than {folder / 'scene'}: writing a separate scene in {out}")
     out.mkdir(exist_ok=True)
     json.dump({"classes": {str(k): v for k, v in sorted(classes.items())},
                "world_frame": "ROS FLU (x forward, y left, z up), meters; unity (x,y,z) -> (z,-x,y)",
@@ -150,7 +160,7 @@ def main():
             feat = feat / feat.norm(dim=1, keepdim=True).clamp_min(1e-8)
             pred, prob = classify(feat, torch.as_tensor(Q).float(), owner, ids, d["count"] if "count" in d else None)
         (out / "preds").mkdir(exist_ok=True)
-        name = f"live_{backbone}"
+        name = f"live_{backbone}" + (f"_{tag}" if tag else "")
         np.savez_compressed(out / "preds" / f"{name}.npz", pred=pred, prob=prob.astype(np.float16),
                             class_ids=np.array(ids))
         acc = (pred[gt != 0] == gt[gt != 0]).mean() if (gt != 0).any() else float("nan")

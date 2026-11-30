@@ -19,6 +19,9 @@
 #   python         interpreter for the mapper: default = the nico_clip env if it exists
 #   rtabmap        false = no RTAB-Map (bring your own TF map -> camera_color_optical_frame)
 #   rviz           false = no RViz
+#   kf_angle, kf_dist, kf_period, kf_still   when a frame becomes a keyframe (deg, m, s, s; kf_still 0 = off)
+#   weight         pixel | view | view_depth: how views are fused (see car_semantic_map/online_map.py)
+#   max_weight     forget beyond ~this many views per voxel (0 = never)
 #   usb2           true = camera on a USB 2 port (lsusb -t shows 480M): 640x480 at 15 fps for depth + colour,
 #                  the most USB 2 carries for both at once. Default false = the driver's own (USB 3) profiles
 import os
@@ -51,6 +54,9 @@ def mapper(context):
             "-p", "pose_source:=tf", "-p", "map_frame:=map",
             "-p", f"max_depth:={LaunchConfiguration('max_depth').perform(context)}",
             "-p", f"stride:={LaunchConfiguration('stride').perform(context)}"]
+    for k in ("kf_angle", "kf_dist", "kf_period", "kf_still", "max_weight"):
+        args += ["-p", f"{k}:={float(LaunchConfiguration(k).perform(context))}"]
+    args += ["-p", f"weight:={LaunchConfiguration('weight').perform(context)}"]
     return [ExecuteProcess(cmd=args, env=env, output="screen", name="semantic_mapper")]
 
 
@@ -95,6 +101,12 @@ def generate_launch_description():
         DeclareLaunchArgument("rtabmap", default_value="true"),
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument("usb2", default_value="false"),
+        DeclareLaunchArgument("kf_angle", default_value="15.0"),
+        DeclareLaunchArgument("kf_dist", default_value="0.3"),
+        DeclareLaunchArgument("kf_period", default_value="0.5"),
+        DeclareLaunchArgument("kf_still", default_value="0.0"),
+        DeclareLaunchArgument("weight", default_value="pixel"),
+        DeclareLaunchArgument("max_weight", default_value="0.0"),
         OpaqueFunction(function=camera),
         OpaqueFunction(function=rtabmap),
         OpaqueFunction(function=mapper),
