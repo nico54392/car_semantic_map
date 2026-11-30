@@ -27,6 +27,7 @@
 #                  into a USB reset loop when the IMU starts; the launch log prints "Device FW version")
 #   profile        colour + depth resolution/fps, default 640x480x30 (what RTAB-Map setups use; HD only adds lag).
 #                  "" = the driver's own defaults
+#   voxel          map resolution in m (default 0.04, indoors)
 #   viz            true = RTAB-Map's own viewer (turns red when tracking is lost: point back until it recovers)
 #   usb2           true = camera on a USB 2 port (lsusb -t shows 480M): 640x480 at 15 fps for depth + colour,
 #                  the most USB 2 carries for both at once. Default false = the driver's own (USB 3) profiles
@@ -60,7 +61,7 @@ def mapper(context):
             "-p", "pose_source:=tf", "-p", "map_frame:=map",
             "-p", f"max_depth:={LaunchConfiguration('max_depth').perform(context)}",
             "-p", f"stride:={LaunchConfiguration('stride').perform(context)}"]
-    for k in ("kf_angle", "kf_dist", "kf_period", "kf_still", "max_weight"):
+    for k in ("kf_angle", "kf_dist", "kf_period", "kf_still", "max_weight", "voxel"):
         args += ["-p", f"{k}:={float(LaunchConfiguration(k).perform(context))}"]
     args += ["-p", f"weight:={LaunchConfiguration('weight').perform(context)}"]
     return [ExecuteProcess(cmd=args, env=env, output="screen", name="semantic_mapper")]
@@ -128,6 +129,7 @@ def generate_launch_description():
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument("usb2", default_value="false"),
         DeclareLaunchArgument("imu", default_value="false"),
+        DeclareLaunchArgument("voxel", default_value="0.04"),
         DeclareLaunchArgument("profile", default_value="640x480x30"),
         DeclareLaunchArgument("viz", default_value="false"),
         DeclareLaunchArgument("kf_angle", default_value="15.0"),
