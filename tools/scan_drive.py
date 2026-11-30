@@ -50,7 +50,7 @@ class Scan(Node):
         else:
             d = (y - self.yaw + math.pi) % (2 * math.pi) - math.pi
             dt = max(now - self.t_odom, 1e-3)
-            if abs(d) / dt > 3 * max(abs(self.w), 0.2) + 1.0 and self.streak < 5:   # faster than it can turn: glitch
+            if abs(d) > 3.0 * dt + math.radians(15) and self.streak < 20:   # faster than the robot can turn: glitch
                 self.glitches += 1; self.streak += 1
                 if self.glitches in (1, 10, 100):
                     self.get_logger().warn(f"ignoring heading jump of {math.degrees(d):.0f} deg in {dt:.2f} s "
