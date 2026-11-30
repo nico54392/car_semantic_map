@@ -295,6 +295,11 @@ class SemanticMapper(Node):
     def publish(self):
         """rebuild the clouds only when something changed; republish every tick so late RViz windows see them"""
         if self.map.n == 0:
+            # empty map (just started or cleared): publish empty clouds so RViz drops the previous run's points
+            z3, z = np.zeros((0, 3), np.float32), np.zeros(0, np.float32)
+            empty = make_cloud(z3, z, np.zeros((0, 3), np.uint8), self.map_frame, self.get_clock().now().to_msg())
+            self.pub_cloud.publish(empty); self.pub_match.publish(empty)
+            self.pub_kf.publish(self.keyframe_msg([]))
             return
         if self.dirty:
             with self.lock:
