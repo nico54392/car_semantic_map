@@ -140,6 +140,10 @@ class SemanticMapper(Node):
         self.stride = P("stride", 2)                           # every stride-th pixel. Point spacing at depth z is
                                                                # stride*z/fx: stride 4 at 320x240 = 19 cm at 10 m
         self.record = P("record", True)                        # keyframes -> <out_dir>/keyframes/ for offline rebuilds
+        self.tf_timeout = P("tf_timeout", 0.3)                # s to wait for the pose at the image time
+        self.tf_latest = P("tf_latest", False)                 # fall back to the latest pose (smears while moving)
+        self.max_rot_speed = P("max_rot_speed", 60.0)          # deg/s: skip frames taken while turning faster (blur)
+        self.edge = P("edge", 0.05)                            # drop depth pixels at object edges (relative jump), 0 = off
         self.labels_topic = P("labels_topic", "")              # Unity GT: /camera/labels/image_raw (RGBDPublisher + GTLabels)
         self.classes_topic = P("classes_topic", "/camera/labels/classes")
         self.kf_dist = P("kf_dist", 0.3)
@@ -159,7 +163,7 @@ class SemanticMapper(Node):
         from car_semantic_map.clip_features import make_extractor
         self.map = OnlineEmbeddingMap(make_extractor(self.backbone), backbone=self.backbone, voxel=self.voxel,
                                       max_depth=self.max_depth, stride=self.stride,
-                                      weight=self.weight, max_weight=self.max_weight)
+                                      weight=self.weight, max_weight=self.max_weight, edge=self.edge)
         self.lock = threading.Lock()
         self.jobs = queue.Queue(maxsize=1)                     # newest keyframe only; PE-B runs in a worker
         self.last_kf, self.t_last_kf, self.cam_pose = None, 0.0, None
@@ -168,7 +172,7 @@ class SemanticMapper(Node):
         self.n_rec = 0                                         # recorded keyframes (keeps counting across clear)
         self.gt_classes = None                                 # {id: name} from /camera/labels/classes
 
-        self.tf = Buffer(); TransformListener(self.tf, self)
+        self.tf = Buffer(); self._tfl = TransformListener(self.tf, self, spin_thread=True)
         if self.pose_source == "topic":
             self.create_subscription(PoseStamped, self.pose_topic, self.on_pose, qos_profile_sensor_data)
         subs = [message_filters.Subscriber(self, Image, self.rgb_topic, qos_profile=qos_profile_sensor_data),
@@ -221,16 +225,21 @@ class SemanticMapper(Node):
             return self.cam_pose
         from rclpy.time import Time
         from rclpy.duration import Duration
-        for t in (Time.from_msg(stamp), Time()):               # exact stamp, else latest
+        # the pose AT the image's time: a pose from another moment smears the map while the camera turns.
+        # "latest" only if tf_latest:=true (e.g. a pose source without history)
+        for t in ((Time.from_msg(stamp), Time()) if self.tf_latest else (Time.from_msg(stamp),)):
             try:
-                tr = self.tf.lookup_transform(self.map_frame, frame, t, timeout=Duration(seconds=0.05))
+                tr = self.tf.lookup_transform(self.map_frame, frame, t, timeout=Duration(seconds=self.tf_timeout))
                 q, v = tr.transform.rotation, tr.transform.translation
                 T = np.eye(4); T[:3, :3] = quat_to_R(q.x, q.y, q.z, q.w); T[:3, 3] = [v.x, v.y, v.z]
                 return T
             except Exception as e:
                 err = e
-        if "tf" not in self.warned:
-            self.warned.add("tf"); self.get_logger().warn(f"no TF {self.map_frame} <- {frame} yet: {err}")
+        self.tf_misses = getattr(self, "tf_misses", 0) + 1
+        if "tf" not in self.warned or self.tf_misses % 50 == 0:
+            self.warned.add("tf")
+            self.get_logger().warn(f"no TF {self.map_frame} <- {frame} at the image time ({self.tf_misses} frames "
+                                   f"skipped): {str(err).splitlines()[0][:160]}")
         return None
 
     def on_classes(self, msg):
@@ -251,6 +260,11 @@ class SemanticMapper(Node):
         T = self.pose_at(depth_msg.header.frame_id or info_msg.header.frame_id, depth_msg.header.stamp)
         if T is None:
             return
+        prev, self.prev_pose = getattr(self, "prev_pose", None), (T, now)
+        if prev is not None and self.max_rot_speed > 0 and now - prev[1] > 1e-3:
+            ang = math.degrees(math.acos(np.clip((np.trace(prev[0][:3, :3].T @ T[:3, :3]) - 1) / 2, -1, 1)))
+            if ang / (now - prev[1]) > self.max_rot_speed:
+                return                                           # turning too fast: blurry image, shaky pose
         if self.last_kf is not None:
             d = np.linalg.norm(T[:3, 3] - self.last_kf[:3, 3])
             ang = math.degrees(math.acos(np.clip((np.trace(self.last_kf[:3, :3].T @ T[:3, :3]) - 1) / 2, -1, 1)))
@@ -377,7 +391,7 @@ class SemanticMapper(Node):
         with self.lock:
             self.map = OnlineEmbeddingMap(self.map.ex, backbone=self.backbone, voxel=self.voxel,
                                           max_depth=self.max_depth, stride=self.stride,
-                                      weight=self.weight, max_weight=self.max_weight)
+                                      weight=self.weight, max_weight=self.max_weight, edge=self.edge)
             self.last_kf, self.dirty = None, True
         res.success, res.message = True, "map cleared"
         return res

@@ -48,10 +48,11 @@ def to_np(x):
 class OnlineEmbeddingMap:
     def __init__(self, extractor=None, backbone="pe-b", voxel=0.1, max_depth=5.0, min_depth=0.2,
                  stride=4, ontology=ROOT / "config" / "ontology.json", temperature=100.0, synonym=0.85,
-                 weight="pixel", max_weight=0.0):
+                 weight="pixel", max_weight=0.0, edge=0.0):
         if weight not in ("pixel", "view", "view_depth"):
             raise ValueError(f"weight must be pixel, view or view_depth, not {weight!r}")
         self.weight, self.max_weight = weight, float(max_weight or 0.0)
+        self.edge = float(edge or 0.0)       # drop depth pixels whose 3x3 neighbourhood jumps by > edge * depth
         self.backbone, self.voxel = backbone, voxel
         self.max_depth, self.min_depth, self.stride = max_depth, min_depth, stride
         self.T, self.synonym = temperature, synonym
@@ -88,6 +89,15 @@ class OnlineEmbeddingMap:
         vs, us = np.mgrid[s // 2:H:s, s // 2:W:s]
         z = depth[vs, us].astype(np.float64)
         ok = np.isfinite(z) & (z > self.min_depth) & (z < self.max_depth)
+        if self.edge > 0:                    # "flying pixels" at object edges: depth between foreground and background
+            d = np.where(np.isfinite(depth) & (depth > 0), depth, np.nan).astype(np.float32)
+            pad = np.pad(d, 1, mode="edge")
+            nb = np.stack([pad[1 + dy:1 + dy + H, 1 + dx:1 + dx + W] for dy in (-1, 0, 1) for dx in (-1, 0, 1)])
+            import warnings
+            with warnings.catch_warnings(), np.errstate(invalid="ignore"):
+                warnings.simplefilter("ignore", RuntimeWarning)              # all-NaN neighbourhoods
+                jump = np.nanmax(nb, 0) - np.nanmin(nb, 0)
+            ok &= ~(jump[vs, us] > self.edge * z)
         u, v, z = us[ok].astype(np.float64), vs[ok].astype(np.float64), z[ok]
         x = (u - K[0, 2]) / K[0, 0] * z
         y = (v - K[1, 2]) / K[1, 1] * z
