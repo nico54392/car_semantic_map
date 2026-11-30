@@ -211,6 +211,8 @@ class OnlineEmbeddingMap:
     # ------------------------------------------------------------------ io
     def save(self, out_dir, compress=True):
         """compress=False: ~10x faster to write and read, several times bigger (live snapshots)"""
+        if self.n == 0:
+            raise ValueError("empty map, nothing to save")
         out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
         extra = {} if self.lsum is None else {"gt_labels": self.gt_labels()}
         (np.savez_compressed if compress else np.savez)(out / "embedded_map.npz", points=self.points, feat=self.features.astype(np.float16),

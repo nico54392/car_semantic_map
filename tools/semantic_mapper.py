@@ -340,6 +340,10 @@ class SemanticMapper(Node):
         return pa
 
     def srv_save(self, req, res):
+        if self.map.n == 0:
+            res.success, res.message = False, "map is empty: nothing saved (no keyframes yet: camera + pose running?)"
+            self.get_logger().warn(res.message)
+            return res
         with self.lock:
             out = self.map.save(self.out_dir)
             if self.gt_classes:
