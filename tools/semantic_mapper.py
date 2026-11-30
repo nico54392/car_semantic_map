@@ -141,7 +141,10 @@ class SemanticMapper(Node):
                                                                # stride*z/fx: stride 4 at 320x240 = 19 cm at 10 m
         self.record = P("record", True)                        # keyframes -> <out_dir>/keyframes/ for offline rebuilds
         self.tf_timeout = P("tf_timeout", 0.3)                # s to wait for the pose at the image time
-        self.tf_latest = P("tf_latest", False)                 # fall back to the latest pose (smears while moving)
+        self.tf_latest = P("tf_latest", False)                 # use the latest pose, not the image's (smears while moving)
+        self.max_lag = P("max_lag", 8.0)                        # s: how long a frame may wait for its SLAM pose
+        self.buffer_period = P("buffer_period", 0.2)           # s between frames held for their pose
+        self.max_pending = int(P("max_pending", 60))
         self.max_rot_speed = P("max_rot_speed", 60.0)          # deg/s: skip frames taken while turning faster (blur)
         self.edge = P("edge", 0.05)                            # drop depth pixels at object edges (relative jump), 0 = off
         self.labels_topic = P("labels_topic", "")              # Unity GT: /camera/labels/image_raw (RGBDPublisher + GTLabels)
@@ -170,6 +173,8 @@ class SemanticMapper(Node):
         self.dirty, self.score_key, self.scores, self.msgs = True, None, None, None
         self.warned = set()
         self.n_rec = 0                                         # recorded keyframes (keeps counting across clear)
+        import collections
+        self.pending, self.t_last_buf, self.n_dropped, self.lag = collections.deque(), 0.0, 0, None
         self.gt_classes = None                                 # {id: name} from /camera/labels/classes
 
         self.tf = Buffer(); self._tfl = TransformListener(self.tf, self, spin_thread=True)
@@ -191,6 +196,7 @@ class SemanticMapper(Node):
         self.create_service(Trigger, "/semantic_map/clear", self.srv_clear)
         self.create_service(Trigger, "/semantic_map/snapshot", self.srv_snapshot)
         self.create_timer(1.0 / max(self.publish_rate, 0.1), self.publish)
+        self.create_timer(0.05, self.drain)
         threading.Thread(target=self.worker, daemon=True).start()
         self.get_logger().info(f"waiting for {self.rgb_topic} + {self.depth_topic} + {self.info_topic}, "
                                f"pose from {'TF (' + self.map_frame + ' <- camera frame)' if self.pose_source == 'tf' else self.pose_topic}")
@@ -254,21 +260,56 @@ class SemanticMapper(Node):
 
     # ---- frames -> keyframes
     def on_frame(self, rgb_msg, depth_msg, info_msg, labels_msg=None):
-        now = time.time()
-        if now - self.t_last_kf < self.kf_period:
+        frame = depth_msg.header.frame_id or info_msg.header.frame_id
+        st = depth_msg.header.stamp
+        t_img = st.sec + st.nanosec * 1e-9
+        if self.pose_source == "topic" or self.tf_latest:          # pose available now (Unity), or "latest" mode
+            T = self.pose_at(frame, st)
+            if T is not None:
+                self.process(rgb_msg, depth_msg, info_msg, labels_msg, T, t_img)
             return
-        T = self.pose_at(depth_msg.header.frame_id or info_msg.header.frame_id, depth_msg.header.stamp)
-        if T is None:
+        # TF from SLAM (RTAB-Map) can lag the images by seconds: hold the frame until its pose exists.
+        # Only a few frames per second are held (keyframes are rarer than that anyway).
+        if t_img - self.t_last_buf < self.buffer_period:
             return
-        prev, self.prev_pose = getattr(self, "prev_pose", None), (T, now)
-        if prev is not None and self.max_rot_speed > 0 and now - prev[1] > 1e-3:
+        self.t_last_buf = t_img
+        self.pending.append((rgb_msg, depth_msg, info_msg, labels_msg, frame, st, t_img, time.time()))
+        while len(self.pending) > self.max_pending:
+            self.pending.popleft(); self.n_dropped += 1
+
+    def drain(self):
+        """process held frames in order as soon as SLAM has a pose for their time"""
+        from rclpy.time import Time
+        while self.pending:
+            rgb_msg, depth_msg, info_msg, labels_msg, frame, st, t_img, t_in = self.pending[0]
+            if self.tf.can_transform(self.map_frame, frame, Time.from_msg(st)):
+                self.pending.popleft()
+                T = self.pose_at(frame, st)
+                if T is not None:
+                    lag = time.time() - t_in
+                    self.lag = lag if self.lag is None else 0.9 * self.lag + 0.1 * lag
+                    self.process(rgb_msg, depth_msg, info_msg, labels_msg, T, t_img)
+                continue
+            if time.time() - t_in > self.max_lag:                  # its pose never came (tracking lost there)
+                self.pending.popleft(); self.n_dropped += 1
+                if self.n_dropped in (1, 10) or self.n_dropped % 100 == 0:
+                    self.get_logger().warn(f"no pose within {self.max_lag:.0f} s for {self.n_dropped} frames "
+                                           f"(is {self.map_frame} <- {frame} published? SLAM lost?)")
+                continue
+            break                                                  # newer frames can't be ready before this one
+
+    def process(self, rgb_msg, depth_msg, info_msg, labels_msg, T, t_img):
+        prev, self.prev_pose = getattr(self, "prev_pose", None), (T, t_img)
+        if prev is not None and self.max_rot_speed > 0 and t_img - prev[1] > 1e-3:
             ang = math.degrees(math.acos(np.clip((np.trace(prev[0][:3, :3].T @ T[:3, :3]) - 1) / 2, -1, 1)))
-            if ang / (now - prev[1]) > self.max_rot_speed:
+            if ang / (t_img - prev[1]) > self.max_rot_speed:
                 return                                           # turning too fast: blurry image, shaky pose
+        if t_img - self.t_last_kf < self.kf_period:
+            return
         if self.last_kf is not None:
             d = np.linalg.norm(T[:3, 3] - self.last_kf[:3, 3])
             ang = math.degrees(math.acos(np.clip((np.trace(self.last_kf[:3, :3].T @ T[:3, :3]) - 1) / 2, -1, 1)))
-            if d < self.kf_dist and ang < self.kf_angle and not (self.kf_still > 0 and now - self.t_last_kf >= self.kf_still):
+            if d < self.kf_dist and ang < self.kf_angle and not (self.kf_still > 0 and t_img - self.t_last_kf >= self.kf_still):
                 return
         try:
             rgb, depth = image_to_numpy(rgb_msg), image_to_numpy(depth_msg)
@@ -294,7 +335,7 @@ class SemanticMapper(Node):
             except queue.Empty:
                 pass
         self.jobs.put((rgb, depth, K, T, labels))
-        self.last_kf, self.t_last_kf = T, now
+        self.last_kf, self.t_last_kf = T, t_img
 
     def worker(self):
         while True:
@@ -315,7 +356,8 @@ class SemanticMapper(Node):
                 except Exception as e:
                     if "rec" not in self.warned:
                         self.warned.add("rec"); self.get_logger().warn(f"could not record keyframes: {e}")
-            self.get_logger().info(f"keyframe {k}: +{n} pts, {self.map.n} voxels, {time.time() - t0:.2f} s | "
+            lag = "" if self.lag is None else f", pose lag {self.lag:.1f} s"
+            self.get_logger().info(f"keyframe {k}: +{n} pts, {self.map.n} voxels, {time.time() - t0:.2f} s{lag} | "
                                    + depth_report(depth, self.map.min_depth, self.max_depth))
 
     # ---- output
