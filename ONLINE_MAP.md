@@ -95,6 +95,24 @@ Point spacing on a surface at depth z is `stride * z / fx`. Unity's 320×240 at 
 default stride 4 gave ~19 cm between points at 10 m and ~38 cm at 20 m (sparser than the 0.1 m voxels). The default
 is now stride 2.
 
+## Drive it yourself, query the live map
+No scan circle and no save step: drive the robot around (Unity keyboard, i.e. the Game view focused, or
+`ros2 run teleop_twist_keyboard teleop_twist_keyboard`) while the mapper builds the map, and type prompts whenever.
+Every prompt takes a fresh snapshot of the map (`/semantic_map/snapshot`, uncompressed so it's quick), plans on it,
+reloads Nav2's map from it (`/map_server/load_map`) and drives there. The mapper keeps mapping meanwhile, so each
+prompt sees everything found so far. When no goal is active nothing is sent on `/cmd_vel`, so the keyboard works.
+```bash
+# T1 endpoint, T2 mapper, T3 RViz: as above
+# T5 (no conda): Unity -> Nav2 glue
+python3 tools/unity_nav2_bridge.py
+# T6 (no conda): Nav2 + MPPI, starting from a blank placeholder map (the first prompt replaces it)
+ros2 launch config/nav2/nav2_unity.launch.py map:=$PWD/config/nav2/blank/map.yaml controller:=mppi
+# T4 (nico_clip + exports): prompts
+python tools/prompt_drive.py --live
+```
+At the prompt: `tree`, `the closest street lamp`, `hedge on my left`, `go back`, `stop`; `refresh` reloads the
+map (and Nav2's) without driving. `--controller pp` drives our own A* path instead (no Nav2 needed).
+
 ## Scoring the live map against Unity ground truth
 This is stage 01's third "Done when": does the robot's own embedding map beat a labels baseline?
 1. Unity: add `GTLabels` (`unity/GTLabels.cs`) to the robot camera and drag it into `RGBDPublisher`'s **Labels**

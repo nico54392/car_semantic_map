@@ -14,6 +14,7 @@ Change what it looks for, any time (RViz updates within a second):
     ros2 param set /semantic_mapper threshold 0.6                     # or: ros2 topic pub ... /semantic_map/threshold std_msgs/Float32 "data: 0.6"
     ros2 service call /semantic_map/save std_srvs/srv/Trigger         # -> <out_dir>/embedded_map.npz (prompt_drive.py --map ai reads it)
     ros2 service call /semantic_map/clear std_srvs/srv/Trigger
+    ros2 service call /semantic_map/snapshot std_srvs/srv/Trigger      # fast copy of the map now (prompt_drive --live)
 
 Publishes
   /semantic_map/cloud      PointCloud2 (x y z intensity rgb), whole map, intensity = prompt score (0 with no prompt)
@@ -177,6 +178,7 @@ class SemanticMapper(Node):
         self.pub_kf = self.create_publisher(PoseArray, "/semantic_map/keyframes", 1)
         self.create_service(Trigger, "/semantic_map/save", self.srv_save)
         self.create_service(Trigger, "/semantic_map/clear", self.srv_clear)
+        self.create_service(Trigger, "/semantic_map/snapshot", self.srv_snapshot)
         self.create_timer(1.0 / max(self.publish_rate, 0.1), self.publish)
         threading.Thread(target=self.worker, daemon=True).start()
         self.get_logger().info(f"waiting for {self.rgb_topic} + {self.depth_topic} + {self.info_topic}, "
@@ -347,6 +349,17 @@ class SemanticMapper(Node):
                                           + (", recorded in keyframes/" if self.record else "")
                                           + f"). Use: python tools/prompt_drive.py {Path(out).parent} --map ai")
         self.get_logger().info(res.message)
+        return res
+
+    def srv_snapshot(self, req, res):
+        """quick uncompressed copy of the map as it is now, in <out_dir>/snapshot/ (prompt_drive.py --live).
+        message = that folder"""
+        with self.lock:
+            if self.map.n == 0:
+                res.success, res.message = False, "map is empty"
+                return res
+            out = self.map.save(Path(self.out_dir) / "snapshot", compress=False)
+        res.success, res.message = True, str(Path(out).parent)
         return res
 
     def srv_clear(self, req, res):

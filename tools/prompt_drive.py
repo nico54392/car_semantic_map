@@ -6,6 +6,14 @@ Type a prompt, the robot drives there, type the next one.  "go to the puddle" ->
     python tools/prompt_drive.py <scene> --map gt          # Unity labels only (no AI): tests planning + driving
     python tools/prompt_drive.py <scene> --map ai          # embedded map only (feature_map.py build), any words
     python tools/prompt_drive.py <scene> --map gt --sim --start 0 0   # no ROS: simulated unicycle, for testing
+    python tools/prompt_drive.py --live                    # the map semantic_mapper is building RIGHT NOW
+
+--live: no saved scene. Drive the robot around yourself (Unity keyboard, or teleop) while semantic_mapper builds
+the map; type a prompt at any time. Each prompt (or "refresh") takes a fresh snapshot of the live map
+(/semantic_map/snapshot), plans on it, and with Nav2 also reloads Nav2's map from that snapshot
+(/map_server/load_map), then drives. The mapper keeps mapping the whole time, so the next prompt sees more.
+Start Nav2 with the placeholder map config/nav2/blank/map.yaml; the first prompt replaces it.
+When it isn't driving a goal it sends nothing on /cmd_vel, so the keyboard keeps working.
 
 Driving: --controller nav2 (default) picks the goal here and hands it to Nav2 (navigate_to_pose): Nav2's planner
 (SmacPlanner2D on the nav2_map.py cost map) plans and its controller drives -- MPPI if launched with
@@ -422,10 +430,14 @@ def reader(q):
 
 
 HELP = ('type a place: "go to the puddle", "the farthest gravel patch", "second closest bush on my left", '
-        '"the mud near the bench", "go back", "back to start", "x y" | stop, list, where, quit')
+        '"the mud near the bench", "go back", "back to start", "x y" | stop, list, where, quit'
+        ' (live: refresh = reload the map now)')
 
 
 def handle_meta(cmd, planner, pose):
+    if cmd in ("list", "help", "?") and planner is None:
+        print("no map loaded yet (live: the first prompt or 'refresh' loads it)\n" + HELP)
+        return True
     if cmd in ("list", "help", "?"):
         print("classes:", ", ".join(planner.names) +
               ("  (+ any other words: zero-shot on the embedded map)" if planner.has_ai and planner.has_gt else
@@ -566,8 +578,8 @@ def run_ros(planner, a):
 
         def finish(self):
             self.active, self.gh, self.pp = False, None, None
-            if self.log and getattr(self, "res", None) is not None:
-                planner.write_view(self.res, traj=np.array([r[1:3] for r in self.log]))   # add the driven route
+            if self.log and getattr(self, "res", None) is not None and getattr(self, "planner", None) is not None:
+                self.planner.write_view(self.res, traj=np.array([r[1:3] for r in self.log]))   # add the driven route
             if self.log and self.log_dir:
                 f = self.log_dir / time.strftime("run_%Y%m%d_%H%M%S.csv")
                 with open(f, "w") as fh:
@@ -593,6 +605,58 @@ def run_ros(planner, a):
                 self.cmd.publish(Twist()); self.finish()
                 print(f"\n  arrived at ({self.pose[0]:.1f}, {self.pose[1]:.1f}). next?\n> ", end="", flush=True)
 
+    # ---- live: plan on a fresh snapshot of semantic_mapper's map at every prompt
+    def snapshot():
+        from std_srvs.srv import Trigger
+        cli = node.create_client(Trigger, "/semantic_map/snapshot")
+        if not cli.wait_for_service(timeout_sec=3.0):
+            print("  semantic_mapper isn't running (no /semantic_map/snapshot)")
+            return None
+        fut = cli.call_async(Trigger.Request())
+        rclpy.spin_until_future_complete(node, fut, timeout_sec=60.0)
+        r = fut.result()
+        if r is None or not r.success:
+            print(f"  no snapshot: {r.message if r else 'timeout'} (drive around a bit first)")
+            return None
+        return r.message
+
+    def nav2_reload(pl, folder):
+        """live map -> control grid -> Nav2 map.pgm/yaml -> map_server load_map"""
+        from car_semantic_map import control_grid as cg
+        from nav2_map import write_nav2
+        from nav2_msgs.srv import LoadMap
+        names, probs = pl.m.classify()
+        seen = pl.m.seen & ~np.isnan(probs).any(1)
+        g = cg.from_points(pl.m.points[seen], probs[seen], names, load_ontology(Path(a.ontology)),
+                           res=a.nav2_res, unknown=a.unknown)
+        t = cg.cost_trav(g, unknown=a.unknown)
+        out = Path(folder) / "nav2"
+        write_nav2(t, g["origin"], g["res"], out)
+        cli = node.create_client(LoadMap, "/map_server/load_map")
+        if not cli.wait_for_service(timeout_sec=3.0):
+            print("  Nav2's map_server isn't running: start Nav2 (blank map) or use --controller pp")
+            return False
+        req = LoadMap.Request(); req.map_url = str(out / "map.yaml")
+        fut = cli.call_async(req)
+        rclpy.spin_until_future_complete(node, fut, timeout_sec=10.0)
+        ok = fut.result() is not None and fut.result().result == 0
+        print(f"  Nav2 map updated ({t.shape[0]}x{t.shape[1]} cells of {a.nav2_res} m)" if ok else "  Nav2 map reload failed")
+        return ok
+
+    def refresh(old):
+        t0 = time.time()
+        folder = snapshot()
+        if folder is None:
+            return old
+        pl = PromptPlanner(folder, "ai", a.cell, a.ontology, a.unknown, a.thresh, a.synonym,
+                           a.standoff, a.min_trav, a.pick, a.weights, "ai")
+        if old is not None:                               # keep "go back" / "back to start" / "the farthest one"
+            pl.history, pl.last_target = old.history, old.last_target
+        if a.controller == "nav2":
+            nav2_reload(pl, folder)
+        print(f"  live map: {len(pl.m.points)} voxels ({time.time() - t0:.1f} s)")
+        return pl
+
     rclpy.init()
     node = Driver()
     q = queue.Queue(); threading.Thread(target=reader, args=(q,), daemon=True).start()
@@ -612,6 +676,12 @@ def run_ros(planner, a):
                 break
             if cmd == "stop":
                 node.halt(); print("  stopped\n> ", end="", flush=True); continue
+            if a.live and cmd == "refresh":
+                planner = refresh(planner); print("> ", end="", flush=True); continue
+            if a.live and cmd not in ("list", "help", "?", "where"):
+                planner = refresh(planner)
+                if planner is None:
+                    print("> ", end="", flush=True); continue
             if not cmd or handle_meta(cmd, planner, node.pose):
                 print("> ", end="", flush=True); continue
             res, msg = planner.plan(cmd, node.pose[:2], node.pose[2])
@@ -623,7 +693,7 @@ def run_ros(planner, a):
             html = planner.write_view(res, open_browser=a.open)
             if html:
                 print(f"  3D view: {html}\n> ", end="", flush=True)
-            node.res = res
+            node.res, node.planner = res, planner
             node.go(res)
     except KeyboardInterrupt:
         pass
@@ -633,7 +703,10 @@ def run_ros(planner, a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("scene")
+    ap.add_argument("scene", nargs="?", help="scene / map folder (not needed with --live)")
+    ap.add_argument("--live", action="store_true",
+                    help="plan on semantic_mapper's map as it is now (snapshot at every prompt); drive around meanwhile")
+    ap.add_argument("--nav2_res", type=float, default=0.2, help="--live: Nav2 map cell size (m)")
     ap.add_argument("--map", choices=["auto", "gt", "ai"], default="auto",
                     help="auto = class names -> Unity labels, any other text -> embedded map (zero-shot); "
                          "gt = labels only; ai = embedded map only")
@@ -667,6 +740,13 @@ def main():
                     help="don't open each prompt's 3D view (view.html) in the browser")
     ap.add_argument("--pose_timeout", type=float, default=1.0)
     a = ap.parse_args()
+    if a.live:
+        if a.sim:
+            sys.exit("--live needs ROS (the map comes from semantic_mapper); --sim works on a saved scene")
+        run_ros(None, a)
+        return
+    if not a.scene:
+        sys.exit("give a scene / map folder, or --live")
     planner = PromptPlanner(a.scene, a.map, a.cell, a.ontology, a.unknown, a.thresh, a.synonym,
                             a.standoff, a.min_trav, a.pick, a.weights, a.cost)
     (run_sim if a.sim else run_ros)(planner, a)

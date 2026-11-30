@@ -209,10 +209,11 @@ class OnlineEmbeddingMap:
         return p.astype(np.float32), sorted(drop - {prompt})
 
     # ------------------------------------------------------------------ io
-    def save(self, out_dir):
+    def save(self, out_dir, compress=True):
+        """compress=False: ~10x faster to write and read, several times bigger (live snapshots)"""
         out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
         extra = {} if self.lsum is None else {"gt_labels": self.gt_labels()}
-        np.savez_compressed(out / "embedded_map.npz", points=self.points, feat=self.features.astype(np.float16),
+        (np.savez_compressed if compress else np.savez)(out / "embedded_map.npz", points=self.points, feat=self.features.astype(np.float16),
                             count=self.count[:self.n].copy(), colors=self.colors, backbone=self.backbone,
                             variant="plain", voxel=self.voxel, keyframes=np.array(self.keyframes),
                             weight=self.weight, max_weight=self.max_weight, **extra)

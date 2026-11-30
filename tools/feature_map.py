@@ -56,6 +56,9 @@ def build(scene_dir, weights, max_views=None, from_depth=False, voxel=0.1, backb
     print(f"saved {out} ({out.stat().st_size / 1e6:.1f} MB)")
 
 
+_ENCODERS = {}      # (backbone, weights) -> extractor: reloading a map (prompt_drive --live) doesn't reload PE-B
+
+
 class EmbeddedMap:
     def __init__(self, scene_dir, weights, ontology=ONTOLOGY):
         d = np.load(Path(scene_dir) / "embedded_map.npz")
@@ -64,9 +67,12 @@ class EmbeddedMap:
         self.feat = torch.from_numpy(d["feat"].astype(np.float32))
         self.seen = self.count > 0
         self.onto = load_ontology(ontology)
-        from car_semantic_map.clip_features import make_extractor
-        self.enc = make_extractor(backbone, weights)
-        print(f"embedded map built with {backbone}")
+        key = (backbone, weights)
+        if key not in _ENCODERS:
+            from car_semantic_map.clip_features import make_extractor
+            _ENCODERS[key] = make_extractor(backbone, weights)
+            print(f"embedded map built with {backbone}")
+        self.enc = _ENCODERS[key]
 
     def query(self, text):
         """cosine similarity of every point to a free-text query (NaN where never seen)"""
