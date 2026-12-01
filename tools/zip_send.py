@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """Robot side (e.g. the Jetson on Cesar): compress the RealSense colour (JPEG) and aligned depth (16-bit PNG,
-lossless) so they fit over Wi-Fi. Needs only numpy + OpenCV, no image_transport plugins. Pair with
-zip_recv.py on the receiving PC, which turns them back into raw images.
+lossless) so they fit over Wi-Fi, and forward the robot's own odometry. Needs only numpy + OpenCV, no
+image_transport plugins. Pair with zip_recv.py on the receiving PC, which turns them back into raw images.
 
     python3 zip_send.py
-    python3 zip_send.py --ros-args -p jpeg_quality:=70
+    python3 zip_send.py --ros-args -p jpeg_quality:=70 -p odom_rate:=50.0
 
-publishes /zip/color and /zip/depth (sensor_msgs/CompressedImage), same header as the raw image.
+publishes /zip/color and /zip/depth (sensor_msgs/CompressedImage, same header as the raw image) and /zip/odom
+(nav_msgs/Odometry from odom_topic, thinned to odom_rate Hz). The odometry is re-stamped with THIS computer's
+clock on arrival (on a Go2 it comes from the motion board, which has its own clock), so images and odometry
+share one clock. odom_topic:="" turns the forwarding off.
+
+On a Go2, the odometry is on the robot's wired network (eth0) and DDS here may only use wlan0: run with a
+CycloneDDS config that lists both interfaces (export CYCLONEDDS_URI=file://$HOME/cyclonedds_both.xml).
 """
 import cv2
 import numpy as np
@@ -14,6 +20,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Image, CompressedImage
+from nav_msgs.msg import Odometry
 
 
 def to_np(msg):
@@ -24,7 +31,7 @@ def to_np(msg):
     if msg.encoding in ("16UC1", "mono16"):
         a = np.frombuffer(msg.data, np.uint16).reshape(msg.height, msg.step // 2)[:, :msg.width]
         return a
-    raise ValueError(f"unsupported encoding {msg.encoding}")
+    raise ValueError("unsupported encoding " + msg.encoding)
 
 
 class Send(Node):
@@ -33,14 +40,20 @@ class Send(Node):
         self.q = int(self.declare_parameter("jpeg_quality", 80).value)
         rgb = self.declare_parameter("rgb_topic", "/camera/color/image_raw").value
         dep = self.declare_parameter("depth_topic", "/camera/aligned_depth_to_color/image_raw").value
+        odom = self.declare_parameter("odom_topic", "/utlidar/robot_odom").value
+        self.odom_dt = 1.0 / float(self.declare_parameter("odom_rate", 50.0).value)
         out = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=2)
         self.pc = self.create_publisher(CompressedImage, "/zip/color", out)
         self.pd = self.create_publisher(CompressedImage, "/zip/depth", out)
+        self.po = self.create_publisher(Odometry, "/zip/odom", qos_profile_sensor_data)
         self.create_subscription(Image, rgb, self.on_rgb, qos_profile_sensor_data)
         self.create_subscription(Image, dep, self.on_depth, qos_profile_sensor_data)
-        self.n, self.bytes = 0, 0
+        if odom:
+            self.create_subscription(Odometry, odom, self.on_odom, qos_profile_sensor_data)
+        self.n, self.bytes, self.n_odom, self.last_odom = 0, 0, 0, 0.0
         self.create_timer(5.0, self.report)
-        self.get_logger().info(f"compressing {rgb} (jpeg q={self.q}) and {dep} (png) -> /zip/color, /zip/depth")
+        self.get_logger().info("compressing %s (jpeg q=%d) and %s (png) -> /zip/color, /zip/depth; odometry %s -> /zip/odom"
+                               % (rgb, self.q, dep, odom or "off"))
 
     def on_rgb(self, msg):
         img = to_np(msg)
@@ -55,6 +68,16 @@ class Send(Node):
         if ok:
             self.publish(self.pd, msg.header, "16UC1; png", buf)
 
+    def on_odom(self, msg):
+        now = self.get_clock().now()
+        t = now.nanoseconds * 1e-9
+        if t - self.last_odom < self.odom_dt:
+            return
+        self.last_odom = t
+        msg.header.stamp = now.to_msg()                 # this computer's clock, same as the camera's
+        self.po.publish(msg)
+        self.n_odom += 1
+
     def publish(self, pub, header, fmt, buf):
         m = CompressedImage()
         m.header, m.format, m.data = header, fmt, buf.tobytes()
@@ -63,11 +86,12 @@ class Send(Node):
         self.bytes += len(m.data)
 
     def report(self):
+        odom = ", odom %.0f Hz" % (self.n_odom / 5) if self.n_odom else ", no odometry"
         if self.n:
-            self.get_logger().info(f"{self.n / 5:.1f} msg/s, {self.bytes / 5 / 1e6:.2f} MB/s")
+            self.get_logger().info("%.1f msg/s, %.2f MB/s%s" % (self.n / 5, self.bytes / 5 / 1e6, odom))
         else:
-            self.get_logger().warn("no camera images yet")
-        self.n, self.bytes = 0, 0
+            self.get_logger().warn("no camera images yet" + odom)
+        self.n, self.bytes, self.n_odom = 0, 0, 0
 
 
 def main():
