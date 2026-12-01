@@ -34,37 +34,33 @@ RViz: "blocks: class colours" is on by default. Set its **Size (m)** to the map'
 - Per-block class histogram over time instead of one fused embedding (robust to one bad view)
 - Export the block grid (ijk, class, confidence) to the control grid / Nav2
 
-## Removing things that left
+## Removing noise and things that left: occupancy filter
 
-Two mechanisms, both on by default in the mapper:
+Default in the mapper: a probabilistic occupancy filter (OctoMap-style log-odds Bayes filter), no classes, no
+extra network passes. Each block holds the log-odds that it is really occupied:
 
-**Transient classes (`transient`, default `person`)**: every image patch is classified against the block classes
-(or the ontology) with the PE features the mapper computes anyway. People ARE mapped, but a block that was mostly
-`person` in the views that saw it is transient: it expires when no keyframe has seen it for `transient_ttl`
-keyframes, and a single see-through view deletes it. Someone standing in view stays; when they walk off, one look
-at the empty spot clears them (their new position appears as they move). The keyframe log shows
-`-N expired (person)`. Looking away for `transient_ttl` keyframes also clears them (a person you no longer see is
-not trusted to still be there).
+- a keyframe sees a surface in the block: `+l_hit` (0.85)
+- a keyframe sees THROUGH it (its depth lands clearly behind the block, more than 10 cm + 2 % of the range; the
+  nearest depth in a 3x3 neighbourhood is used so object edges don't count; background past max_depth counts):
+  `+l_miss` (-0.6)
+- clamped to [`l_min`, `l_max`] = [-2, 2], so even a wall seen 500 times can still be cleared
+- shown while log-odds > `l_show` (1.0, i.e. seen in 2+ views), deleted below `l_drop` (-0.5)
 
-**Exclude (`exclude`, default off)**: the hard version, those classes never enter the map at all.
-`-p exclude:="person"`. Log: `N% of pixels excluded`.
+Effects: a stray depth pixel (one hit) never shows; a person or chair that left is hidden after 2 views of the
+empty spot and deleted after ~5; a ghost wall in front of the real one is seen through and goes. Blocks hidden
+behind something closer get no evidence and stay as they are. A ghost *behind* a real wall is never seen through;
+re-fusing with RTAB-Map's loop-closure-corrected poses is the fix for those.
 
-**Free-space carving (`carve`)**: for everything else that moves (chairs, doors, a ghost wall in front of the real
-one). A block whose depth lands clearly *behind* it (the camera sees through it: whatever was there is gone) in
-`carve_min` views in a row, with no view seeing it as a surface in between, is deleted. "Clearly behind" = more
-than `carve_margin` + 2 % of the range, including background beyond `max_depth`; the nearest depth in a 3x3
-neighbourhood is used so object edges never carve; blocks hidden behind something closer are never touched. The
-keyframe log shows `-N carved`.
+Everything the mapper publishes, scores, classifies and saves uses the shown blocks only. Keyframe log:
+`shown/total blocks, -N dropped`.
 
 | param | default | meaning |
 |---|---|---|
-| `transient` | person | classes mapped only while seen (expire, carve on one see-through), "" = off |
-| `transient_ttl` | 10 | keyframes without a view before a transient block expires |
-| `exclude` | "" | classes never mapped at all |
-| `exclude_margin` | 0.0 | cosine lead a transient/excluded class needs over the runner-up |
-| `carve` | true | free-space carving on/off |
-| `carve_margin` | 0.10 | m (+2 % of range) the depth must land behind a block to count as seen-through |
-| `carve_min` | 3 | see-through views in a row before a block goes |
+| `occupancy` | true | the filter on/off |
+| `l_hit` / `l_miss` | 0.85 / -0.6 | evidence per view (seen / seen through) |
+| `l_min` / `l_max` | -2.0 / 2.0 | clamp (lower `l_max` = clears faster) |
+| `l_show` / `l_drop` | 1.0 / -0.5 | show above / delete below |
 
-Carving removes ghosts *in front of* a real surface. A ghost *behind* a real wall is never seen through (the wall
-hides it); re-fusing with RTAB-Map's loop-closure-corrected poses is the fix for those.
+Older, optional: `carve:=true` with `occupancy:=false` (delete after `carve_min` see-throughs in a row);
+`transient:="person"` (blocks PE classifies as person expire after `transient_ttl` unseen keyframes; costs a
+patch classification per frame); `exclude:="person"` (never map those classes).

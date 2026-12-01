@@ -50,7 +50,8 @@ class OnlineEmbeddingMap:
                  stride=4, ontology=ROOT / "config" / "ontology.json", temperature=100.0, synonym=0.85,
                  weight="pixel", max_weight=0.0, edge=0.0, carve=False, carve_margin=0.10, carve_min=3,
                  carve_ratio=None, exclude=(), exclude_vocab=None, exclude_margin=0.0, exclude_grow=1,
-                 transient=(), transient_ttl=10):
+                 transient=(), transient_ttl=10, occupancy=False, l_hit=0.85, l_miss=-0.6, l_min=-2.0, l_max=2.0,
+                 l_show=1.0, l_drop=-0.5):
         if weight not in ("pixel", "view", "view_depth"):
             raise ValueError(f"weight must be pixel, view or view_depth, not {weight!r}")
         self.weight, self.max_weight = weight, float(max_weight or 0.0)
@@ -73,6 +74,14 @@ class OnlineEmbeddingMap:
         self.hits = np.zeros(0, np.int32)     # keyframes that saw a surface in the block
         self.miss = np.zeros(0, np.int32)     # see-through views since the last time it was seen
         self.last_carved, self.carved = 0, 0
+        # probabilistic occupancy (OctoMap-style log-odds Bayes filter): each view that sees a surface in a block
+        # adds l_hit, each view that sees THROUGH it adds l_miss, clamped to [l_min, l_max] so anything can still
+        # change its mind. Blocks are shown while their log-odds > l_show and deleted below l_drop. Removes noise
+        # (one stray hit never shows), and people / objects that left and ghost walls in front (seen through).
+        self.occupancy = bool(occupancy)
+        self.l_hit, self.l_miss, self.l_min, self.l_max = float(l_hit), float(l_miss), float(l_min), float(l_max)
+        self.l_show, self.l_drop = float(l_show), float(l_drop)
+        self.occ = np.zeros(0, np.float32)      # log-odds of being occupied (0 = p 0.5)
         # dynamic-class filter: image patches classified as one of `exclude` (e.g. person) never enter the map.
         # Each patch is classified against exclude_vocab (e.g. the block classes; default ontology + exclude),
         # winner must beat the runner-up by exclude_margin (cosine); the mask grows by exclude_grow patches.
@@ -103,13 +112,13 @@ class OnlineEmbeddingMap:
         p = np.zeros((new, 3), np.float64); k = np.zeros(new, np.int32); w = np.zeros(new, np.float64)
         g = np.zeros((new, 3), np.int32)
         hi = np.zeros(new, np.int32); mi = np.zeros(new, np.int32)
-        lh = np.zeros(new, np.int32); dy = np.zeros(new, np.int32)
+        lh = np.zeros(new, np.int32); dy = np.zeros(new, np.int32); oc = np.zeros(new, np.float32)
         if cap:
             f[:cap], c[:cap], p[:cap], k[:cap], w[:cap] = self.fsum, self.csum, self.psum, self.count, self.wsum
             g[:cap], hi[:cap], mi[:cap] = self.ijk, self.hits, self.miss
-            lh[:cap], dy[:cap] = self.last_hit, self.dyn
+            lh[:cap], dy[:cap], oc[:cap] = self.last_hit, self.dyn, self.occ
         self.fsum, self.csum, self.psum, self.count, self.wsum, self.ijk = f, c, p, k, w, g
-        self.hits, self.miss, self.last_hit, self.dyn = hi, mi, lh, dy
+        self.hits, self.miss, self.last_hit, self.dyn, self.occ = hi, mi, lh, dy, oc
         if self.lsum is not None:
             l2 = np.zeros((new, self.lsum.shape[1]), np.float32); l2[:cap] = self.lsum; self.lsum = l2
 
@@ -141,14 +150,14 @@ class OnlineEmbeddingMap:
         return (cell[:, 0] + 2 ** 20) * 2 ** 42 + (cell[:, 1] + 2 ** 20) * 2 ** 21 + (cell[:, 2] + 2 ** 20)
 
     def carve_view(self, depth, K, T_world_cam):
-        """count, for every block in view, whether this depth image sees THROUGH it; delete blocks that are seen
-        through more than they are seen. Returns #blocks deleted."""
+        """find every block this depth image sees THROUGH (free space); occupancy on: lower its log-odds and delete
+        it below l_drop; off: delete it after carve_min see-through views in a row. Returns #blocks deleted."""
         self.last_carved = 0
         if self.n == 0:
             return 0
         H, W = depth.shape
         T_cw = np.linalg.inv(np.asarray(T_world_cam, float))
-        pc = self.points.astype(np.float64) @ T_cw[:3, :3].T + T_cw[:3, 3]
+        pc = self._points_all().astype(np.float64) @ T_cw[:3, :3].T + T_cw[:3, 3]
         z = pc[:, 2]
         cand = np.nonzero((z > self.min_depth) & (z < self.max_depth))[0]
         if len(cand) == 0:
@@ -169,7 +178,11 @@ class OnlineEmbeddingMap:
         rows = cand[through]
         self.miss[rows] += 1
         tr = self.is_transient(rows)
-        bad = rows[(self.miss[rows] >= self.carve_min) | (tr & (self.miss[rows] >= 1))]
+        if self.occupancy:
+            self.occ[rows] = np.maximum(self.occ[rows] + self.l_miss, self.l_min)
+            bad = rows[(self.occ[rows] < self.l_drop) | (tr & (self.miss[rows] >= 1))]
+        else:
+            bad = rows[(self.miss[rows] >= self.carve_min) | (tr & (self.miss[rows] >= 1))]
         if len(bad):
             self.remove(bad)
         self.last_carved = len(bad)
@@ -182,7 +195,7 @@ class OnlineEmbeddingMap:
         keep[np.asarray(rows)] = False
         k = np.nonzero(keep)[0]
         m = len(k)
-        for name in ("fsum", "csum", "psum", "count", "wsum", "ijk", "hits", "miss", "last_hit", "dyn", "lsum"):
+        for name in ("fsum", "csum", "psum", "count", "wsum", "ijk", "hits", "miss", "last_hit", "dyn", "occ", "lsum"):
             a = getattr(self, name)
             if a is not None and len(a):
                 a[:m] = a[k]
@@ -226,7 +239,7 @@ class OnlineEmbeddingMap:
             features = to_np(f)
         C, h, w = features.shape
         H, W = depth.shape
-        if self.carve:
+        if self.carve or self.occupancy:
             self.carve_view(depth, K, T_world_cam)
         pw, u, v, z = self.backproject(depth, K, T_world_cam)
         if len(pw) == 0:
@@ -277,6 +290,8 @@ class OnlineEmbeddingMap:
         np.add.at(self.count, r, 1)
         self.hits[rows] += 1                                # one view per block
         self.miss[rows] = 0                                 # seen again: the see-through streak restarts
+        if self.occupancy:
+            self.occ[rows] = np.minimum(self.occ[rows] + self.l_hit, self.l_max)
         kf = len(self.keyframes)
         self.last_hit[rows] = kf
         if tmask is not None:
@@ -307,26 +322,48 @@ class OnlineEmbeddingMap:
         return len(pw)
 
     # ------------------------------------------------------------------ reading
+    # Everything below reads the VISIBLE blocks only (occupancy on: log-odds > l_show; off: all), so the clouds,
+    # scores, block classes and saved maps all line up row for row.
+    @property
+    def visible(self):
+        """(n,) bool: blocks to show / use"""
+        if not self.occupancy:
+            return np.ones(self.n, bool)
+        return self.occ[:self.n] > self.l_show
+
+    @property
+    def n_visible(self):
+        return int(self.visible.sum())
+
+    def _points_all(self):
+        return (self.psum[:self.n] / np.maximum(self.wsum[:self.n, None], 1e-9)).astype(np.float32)
+
     @property
     def points(self):
-        return (self.psum[:self.n] / np.maximum(self.wsum[:self.n, None], 1e-9)).astype(np.float32)
+        return self._points_all()[self.visible]
 
     @property
     def centers(self):
         """block map: the centre of each voxel's grid cell (cubes of side `voxel`, no overlap)"""
-        return ((self.ijk[:self.n].astype(np.float64) + 0.5) * self.voxel).astype(np.float32)
+        return ((self.ijk[:self.n][self.visible].astype(np.float64) + 0.5) * self.voxel).astype(np.float32)
 
     @property
     def colors(self):
-        return (self.csum[:self.n] / np.maximum(self.wsum[:self.n, None], 1e-9)).clip(0, 255).astype(np.uint8)
+        c = self.csum[:self.n][self.visible] / np.maximum(self.wsum[:self.n][self.visible, None], 1e-9)
+        return c.clip(0, 255).astype(np.uint8)
 
     @property
     def features(self):
-        f = self.fsum[:self.n]
+        f = self.fsum[:self.n][self.visible]
         return f / np.maximum(np.linalg.norm(f, axis=1, keepdims=True), 1e-8)
 
+    @property
+    def probability(self):
+        """occupancy probability of the visible blocks"""
+        return (1.0 / (1.0 + np.exp(-self.occ[:self.n][self.visible]))).astype(np.float32)
+
     def gt_labels(self):
-        return None if self.lsum is None else self.lsum[:self.n].argmax(1)
+        return None if self.lsum is None else self.lsum[:self.n][self.visible].argmax(1)
 
     # ------------------------------------------------------------------ queries
     def _text(self, prompts):
@@ -401,7 +438,8 @@ class OnlineEmbeddingMap:
         out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
         extra = {} if self.lsum is None else {"gt_labels": self.gt_labels()}
         (np.savez_compressed if compress else np.savez)(out / "embedded_map.npz", points=self.points, feat=self.features.astype(np.float16),
-                            count=self.count[:self.n].copy(), colors=self.colors, backbone=self.backbone,
+                            count=self.count[:self.n][self.visible].copy(), colors=self.colors, backbone=self.backbone,
                             variant="plain", voxel=self.voxel, keyframes=np.array(self.keyframes),
-                            weight=self.weight, max_weight=self.max_weight, ijk=self.ijk[:self.n].copy(), **extra)
+                            weight=self.weight, max_weight=self.max_weight, ijk=self.ijk[:self.n][self.visible].copy(),
+                            occupancy=self.occ[:self.n][self.visible].copy(), **extra)
         return out / "embedded_map.npz"

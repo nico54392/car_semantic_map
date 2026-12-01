@@ -150,11 +150,18 @@ class SemanticMapper(Node):
         self.max_pending = int(P("max_pending", 60))
         self.max_rot_speed = P("max_rot_speed", 60.0)          # deg/s: skip frames taken while turning faster (blur)
         self.edge = P("edge", 0.05)                            # drop depth pixels at object edges (relative jump), 0 = off
-        self.carve = P("carve", True)                          # delete blocks the camera sees through (people who left)
+        self.occupancy = P("occupancy", True)                  # log-odds occupancy filter (noise + things that left)
+        self.l_hit = P("l_hit", 0.85)                          # log-odds added when a view sees a surface in a block
+        self.l_miss = P("l_miss", -0.6)                        # ... added when a view sees through it
+        self.l_min = P("l_min", -2.0)                          # clamp: lowest log-odds
+        self.l_max = P("l_max", 2.0)                           # clamp: highest (lower = forgets faster)
+        self.l_show = P("l_show", 1.0)                         # shown above this (1.0: needs 2 views)
+        self.l_drop = P("l_drop", -0.5)                        # deleted below this
+        self.carve = P("carve", False)                         # old rule (see-through streak), when occupancy is off
         self.carve_margin = P("carve_margin", 0.10)            # m (+2% of range) the depth must land behind a block
         self.carve_min = P("carve_min", 3)                     # see-through views in a row before a block goes
         self.exclude = P("exclude", "")                        # classes never mapped at all, "" = off
-        self.transient = P("transient", "person")              # classes mapped only while seen (expire, carve fast)
+        self.transient = P("transient", "")                    # classes mapped only while seen (needs PE per frame)
         self.transient_ttl = P("transient_ttl", 10)            # keyframes without a view before a transient block goes
         self.exclude_margin = P("exclude_margin", 0.0)         # cosine lead the excluded class needs over the next
         self.labels_topic = P("labels_topic", "")              # Unity GT: /camera/labels/image_raw (RGBDPublisher + GTLabels)
@@ -183,7 +190,9 @@ class SemanticMapper(Node):
                                       carve=self.carve, carve_margin=self.carve_margin, carve_min=int(self.carve_min),
                                       exclude=parse_classes(self.exclude),
                                       exclude_vocab=self.classes or None, exclude_margin=self.exclude_margin,
-                                      transient=parse_classes(self.transient), transient_ttl=int(self.transient_ttl))
+                                      transient=parse_classes(self.transient), transient_ttl=int(self.transient_ttl),
+                                      occupancy=self.occupancy, l_hit=self.l_hit, l_miss=self.l_miss, l_min=self.l_min,
+                                      l_max=self.l_max, l_show=self.l_show, l_drop=self.l_drop)
         self.lock = threading.Lock()
         self.jobs = queue.Queue(maxsize=1)                     # newest keyframe only; PE-B runs in a worker
         self.last_kf, self.t_last_kf, self.cam_pose = None, 0.0, None
@@ -385,12 +394,12 @@ class SemanticMapper(Node):
                     if "rec" not in self.warned:
                         self.warned.add("rec"); self.get_logger().warn(f"could not record keyframes: {e}")
             lag = "" if self.lag is None else f", pose lag {self.lag:.1f} s"
-            carved = f", -{self.map.last_carved} carved" if self.map.last_carved else ""
+            carved = f", -{self.map.last_carved} dropped" if self.map.last_carved else ""
             if self.map.last_expired:
                 carved += f", -{self.map.last_expired} expired ({', '.join(self.map.transient)})"
             if self.map.last_excluded >= 0.01:
                 carved += f", {100 * self.map.last_excluded:.0f}% of pixels excluded ({', '.join(self.map.exclude)})"
-            self.get_logger().info(f"keyframe {k}: +{n} pts, {self.map.n} voxels{carved}, {time.time() - t0:.2f} s{lag} | "
+            self.get_logger().info(f"keyframe {k}: +{n} pts, {self.map.n_visible}/{self.map.n} blocks shown{carved}, {time.time() - t0:.2f} s{lag} | "
                                    + depth_report(depth, self.map.min_depth, self.max_depth))
 
     # ---- output
@@ -492,7 +501,9 @@ class SemanticMapper(Node):
                                       carve=self.carve, carve_margin=self.carve_margin, carve_min=int(self.carve_min),
                                       exclude=parse_classes(self.exclude),
                                       exclude_vocab=self.classes or None, exclude_margin=self.exclude_margin,
-                                      transient=parse_classes(self.transient), transient_ttl=int(self.transient_ttl))
+                                      transient=parse_classes(self.transient), transient_ttl=int(self.transient_ttl),
+                                      occupancy=self.occupancy, l_hit=self.l_hit, l_miss=self.l_miss, l_min=self.l_min,
+                                      l_max=self.l_max, l_show=self.l_show, l_drop=self.l_drop)
             self.last_kf, self.dirty = None, True
         res.success, res.message = True, "map cleared"
         return res
