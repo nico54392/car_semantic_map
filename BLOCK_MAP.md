@@ -64,3 +64,21 @@ Everything the mapper publishes, scores, classifies and saves uses the shown blo
 Older, optional: `carve:=true` with `occupancy:=false` (delete after `carve_min` see-throughs in a row);
 `transient:="person"` (blocks PE classifies as person expire after `transient_ttl` unseen keyframes; costs a
 patch classification per frame); `exclude:="person"` (never map those classes).
+
+## Paths to a prompt (plan only)
+
+`tools/prompt_plan.py` (no conda, reads what the mapper publishes) plans from the robot to whatever you type and
+draws it in RViz. It never sends anything to the robot.
+
+    source /opt/ros/humble/setup.bash
+    python3 tools/prompt_plan.py                       # then type: chair | pick biggest | standoff 1.2 | clear
+
+- robot pose: TF map -> base_link (Go2 odometry setup); floor = robot z - base_height (0.30, Go2 standing),
+  refined to the densest block layer there
+- grid (10 cm): blocks between 12 cm and 55 cm above the floor are obstacles, inflated 35 cm (no-go) + 30 cm
+  (costs extra); blocks at floor height are walkable; never-seen space is not used unless no path exists
+  without it (then the message says CROSSES UNSEEN SPACE) or you type `unknown on`
+- target: the mapper's matching blocks, grouped into blobs; floor-height blobs (a rug) -> goal on them;
+  anything else -> goal `standoff` m away, facing it; `pick nearest|biggest|farthest` (nearest = by path)
+- replans every 2 s while a prompt is set, so the path follows the map as it grows
+- RViz: "plan: path", "plan: goal", "plan: target", "plan: grid it planned on" (off by default)

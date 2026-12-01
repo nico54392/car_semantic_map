@@ -142,6 +142,51 @@ Visualization Manager:
         Depth: 1
       Color: 255; 255; 255
       Line Style: Lines
+    - Class: rviz_default_plugins/Path
+      Name: "plan: path to prompt (plan only)"
+      Enabled: true
+      Topic:
+        Value: /semantic_plan/path
+        Depth: 1
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+      Color: 255; 0; 255
+      Line Style: Billboards
+      Line Width: 0.06
+    - Class: rviz_default_plugins/Pose
+      Name: "plan: goal"
+      Enabled: true
+      Topic:
+        Value: /semantic_plan/goal
+        Depth: 1
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+      Shape: Arrow
+      Color: 255; 0; 255
+      Shaft Length: 0.5
+      Head Length: 0.2
+    - Class: rviz_default_plugins/Marker
+      Name: "plan: target"
+      Enabled: true
+      Topic:
+        Value: /semantic_plan/target
+        Depth: 1
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+    - Class: rviz_default_plugins/Map
+      Name: "plan: grid it planned on"
+      Enabled: false
+      Topic:
+        Value: /semantic_plan/grid
+        Depth: 1
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+      Color Scheme: costmap
+      Alpha: 0.6
   Enabled: true
   Global Options:
     Background Color: 25; 25; 30

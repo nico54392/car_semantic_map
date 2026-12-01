@@ -218,6 +218,8 @@ class SemanticMapper(Node):
         self.pub_cloud = self.create_publisher(PointCloud2, "/semantic_map/cloud", 1)
         self.pub_match = self.create_publisher(PointCloud2, "/semantic_map/matches", 1)
         self.pub_heat = self.create_publisher(PointCloud2, "/semantic_map/heat", 1)
+        self.pub_info = self.create_publisher(String, "/semantic_map/score_info", 1)   # which prompt the clouds show
+        self.score_info = None
         self.pub_kf = self.create_publisher(PoseArray, "/semantic_map/keyframes", 1)
         self.pub_blocks = self.create_publisher(PointCloud2, "/semantic_map/blocks", 1)
         self.pub_legend = self.create_publisher(String, "/semantic_map/legend", 1)
@@ -426,6 +428,10 @@ class SemanticMapper(Node):
                     self.scores, dropped = self.map.score(self.prompt, self.mode, self.classes or None)
                     self.score_key = key
                     hit = (self.scores >= self.threshold).sum()
+                    import json
+                    self.score_info = String(data=json.dumps({"prompt": self.prompt, "mode": self.mode,
+                                                              "threshold": self.threshold, "blocks": int(len(pts)),
+                                                              "matches": int(hit), "keyframes": len(self.map.keyframes)}))
                     lo, med, hi = np.percentile(self.scores, [2, 50, 98]) if len(self.scores) else (0, 0, 0)
                     self.get_logger().info(f'"{self.prompt}" ({self.mode}): {hit} / {len(pts)} points >= {self.threshold:.2f}; '
                                            f"score p2 {lo:.3f} | median {med:.3f} | p98 {hi:.3f} | max {self.scores.max():.3f}"
@@ -460,6 +466,8 @@ class SemanticMapper(Node):
         for msg, pub in zip(self.msgs, (self.pub_cloud, self.pub_match, self.pub_kf, self.pub_heat)):
             msg.header.stamp = stamp
             pub.publish(msg)
+        if self.score_info is not None and self.prompt:
+            self.pub_info.publish(self.score_info)
         if self.blocks_msg is not None:
             self.blocks_msg.header.stamp = stamp
             self.pub_blocks.publish(self.blocks_msg)
