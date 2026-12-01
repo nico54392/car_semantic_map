@@ -64,6 +64,8 @@ class OnlineEmbeddingMap:
         self.psum = np.zeros((0, 3), np.float64)
         self.count = np.zeros(0, np.int32)
         self.wsum = np.zeros(0, np.float64)  # accumulated weight (= count in pixel mode without forgetting)
+        self.ijk = np.zeros((0, 3), np.int32)  # grid cell of each voxel (block map: cube at (ijk + 0.5) * voxel)
+        self._block_cache = {}
         self.lsum = None                      # optional GT label votes (N, L) for evaluation
         self.n = 0
         self.keyframes = []                   # T_world_cam of every inserted keyframe
@@ -77,9 +79,11 @@ class OnlineEmbeddingMap:
         new = max(need, int(cap * 1.5) + 1024)
         f = np.zeros((new, C), np.float32); c = np.zeros((new, 3), np.float32)
         p = np.zeros((new, 3), np.float64); k = np.zeros(new, np.int32); w = np.zeros(new, np.float64)
+        g = np.zeros((new, 3), np.int32)
         if cap:
             f[:cap], c[:cap], p[:cap], k[:cap], w[:cap] = self.fsum, self.csum, self.psum, self.count, self.wsum
-        self.fsum, self.csum, self.psum, self.count, self.wsum = f, c, p, k, w
+            g[:cap] = self.ijk
+        self.fsum, self.csum, self.psum, self.count, self.wsum, self.ijk = f, c, p, k, w, g
         if self.lsum is not None:
             l2 = np.zeros((new, self.lsum.shape[1]), np.float32); l2[:cap] = self.lsum; self.lsum = l2
 
@@ -120,19 +124,23 @@ class OnlineEmbeddingMap:
         fu = np.clip((u * w) // W, 0, w - 1); fv = np.clip((v * h) // H, 0, h - 1)
         feat = features[:, fv, fu].T.astype(np.float32)
         col = rgb[v, u].astype(np.float32) if rgb is not None else np.zeros((len(u), 3), np.float32)
-        key = np.floor(pw / self.voxel).astype(np.int64)
-        key = (key[:, 0] + 2 ** 20) * 2 ** 42 + (key[:, 1] + 2 ** 20) * 2 ** 21 + (key[:, 2] + 2 ** 20)
-        uk, inv = np.unique(key, return_inverse=True)
+        cell = np.floor(pw / self.voxel).astype(np.int64)
+        key = (cell[:, 0] + 2 ** 20) * 2 ** 42 + (cell[:, 1] + 2 ** 20) * 2 ** 21 + (cell[:, 2] + 2 ** 20)
+        uk, first, inv = np.unique(key, return_index=True, return_inverse=True)
         inv = inv.reshape(-1)
         rows = np.empty(len(uk), np.int64)
+        new_rows, new_cells = [], []
         for i, k in enumerate(uk.tolist()):                 # map voxel keys -> rows (new voxels appended)
             r = self.index.get(k)
             if r is None:
                 r = self.index[k] = self.n; self.n += 1
+                new_rows.append(r); new_cells.append(first[i])
             rows[i] = r
         if labels is not None and self.lsum is None:
             self.lsum = np.zeros((0 if self.fsum is None else len(self.fsum), n_labels or 256), np.float32)
         self._grow(self.n, C)
+        if new_rows:
+            self.ijk[np.array(new_rows)] = cell[np.array(new_cells)].astype(np.int32)
         r = rows[inv]
         if self.weight == "pixel":
             ws = np.ones(len(r))
@@ -162,12 +170,18 @@ class OnlineEmbeddingMap:
             np.add.at(self.lsum, (r[ok], lab[ok]), 1)
         self.keyframes.append(np.asarray(T_world_cam, float))
         self._class_cache.clear()
+        self._block_cache.clear()
         return len(pw)
 
     # ------------------------------------------------------------------ reading
     @property
     def points(self):
         return (self.psum[:self.n] / np.maximum(self.wsum[:self.n, None], 1e-9)).astype(np.float32)
+
+    @property
+    def centers(self):
+        """block map: the centre of each voxel's grid cell (cubes of side `voxel`, no overlap)"""
+        return ((self.ijk[:self.n].astype(np.float64) + 0.5) * self.voxel).astype(np.float32)
 
     @property
     def colors(self):
@@ -193,6 +207,31 @@ class OnlineEmbeddingMap:
             Q, own = self.ex.class_features([self.onto[n].get("prompts", [n]) for n in names])
             self._class_cache[key] = (names, to_np(Q), np.asarray(own))
         return self._class_cache[key]
+
+    def classify_blocks(self, classes=None):
+        """Cosine matrix blocks x classes -> each block's class.
+        classes: list of names (free text; ontology names use their ontology prompts), default all ontology classes.
+        A class's similarity = its best prompt. Returns names, label (N,), confidence (N,) = softmax prob of the
+        winner, margin (N,) = cosine gap to the runner-up, S (N,K) cosine matrix."""
+        names = [c.strip().lower() for c in (classes or list(self.onto)) if c.strip()]
+        key = (tuple(names), self.n, len(self.keyframes))
+        if key in self._block_cache:
+            return self._block_cache[key]
+        F = self.features
+        if len(F) == 0 or not names:
+            out = names, np.zeros(0, int), np.zeros(0, np.float32), np.zeros(0, np.float32), np.zeros((0, len(names)), np.float32)
+            return out
+        Q, own = self.ex.class_features([self.onto[n].get("prompts", [n]) if n in self.onto else [n] for n in names])
+        Q, own = to_np(Q), np.asarray(own)
+        sims = F @ Q.T                                                  # (N, prompts)
+        S = np.stack([sims[:, own == k].max(1) for k in range(len(names))], 1).astype(np.float32)
+        z = S * self.T; z -= z.max(1, keepdims=True)
+        P = np.exp(z); P /= P.sum(1, keepdims=True)
+        label = S.argmax(1)
+        top2 = np.sort(S, 1)[:, -2:] if S.shape[1] > 1 else np.concatenate([S, S], 1)
+        out = names, label, P[np.arange(len(P)), label].astype(np.float32), (top2[:, 1] - top2[:, 0]).astype(np.float32), S
+        self._block_cache.clear(); self._block_cache[key] = out
+        return out
 
     def score(self, prompt, mode="prob"):
         """per-voxel score for a prompt. mode 'prob': P(prompt beats every ontology class), 0..1
@@ -228,5 +267,5 @@ class OnlineEmbeddingMap:
         (np.savez_compressed if compress else np.savez)(out / "embedded_map.npz", points=self.points, feat=self.features.astype(np.float16),
                             count=self.count[:self.n].copy(), colors=self.colors, backbone=self.backbone,
                             variant="plain", voxel=self.voxel, keyframes=np.array(self.keyframes),
-                            weight=self.weight, max_weight=self.max_weight, **extra)
+                            weight=self.weight, max_weight=self.max_weight, ijk=self.ijk[:self.n].copy(), **extra)
         return out / "embedded_map.npz"

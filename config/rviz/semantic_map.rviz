@@ -24,8 +24,25 @@ Visualization Manager:
       Show Names: false
       Marker Scale: 0.5
     - Class: rviz_default_plugins/PointCloud2
-      Name: "map: prompt score (intensity)"
+      Name: "blocks: class colours (set Size = voxel)"
       Enabled: true
+      Topic:
+        Value: /semantic_map/blocks
+        Depth: 1
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+      Style: Boxes
+      Size (m): 0.04
+      Alpha: 1
+      Color Transformer: RGB8
+      Position Transformer: XYZ
+      Decay Time: 0
+      Queue Size: 2
+      Selectable: true
+    - Class: rviz_default_plugins/PointCloud2
+      Name: "map: prompt score (intensity)"
+      Enabled: false
       Topic:
         Value: /semantic_map/cloud
         Depth: 1
@@ -33,7 +50,7 @@ Visualization Manager:
         Reliability Policy: Reliable
         History Policy: Keep Last
       Style: Boxes
-      Size (m): 0.09
+      Size (m): 0.04
       Alpha: 1
       Color Transformer: Intensity
       Channel Name: intensity
@@ -56,7 +73,7 @@ Visualization Manager:
         Depth: 1
         Reliability Policy: Reliable
       Style: Boxes
-      Size (m): 0.09
+      Size (m): 0.04
       Alpha: 1
       Color Transformer: RGB8
       Position Transformer: XYZ
@@ -69,7 +86,7 @@ Visualization Manager:
         Depth: 1
         Reliability Policy: Reliable
       Style: Boxes
-      Size (m): 0.12
+      Size (m): 0.05
       Alpha: 1
       Color Transformer: FlatColor
       Color: 255; 40; 40

@@ -9,6 +9,9 @@ No conda needed (only ROS):
 At the prompt:
     chair                 look for "chair" (RViz recolours the map, matches = red boxes)
     t 0.4                 threshold (default the mapper's, 0.5)
+    classes floor, wall, table, chair, mug     block classes (cosine matrix); "classes" alone = ontology
+    legend                class colours + how many blocks each (block map)
+    conf 0.3              blocks less confident than this go grey
     save                  save the map (embedded_map.npz in the run folder)
     clear                 start the map over
     quit
@@ -32,6 +35,8 @@ class Console(Node):
         self.t_match = self.t_all = 0.0
         self.create_subscription(PointCloud2, "/semantic_map/matches", self.on_match, 1)
         self.create_subscription(PointCloud2, "/semantic_map/cloud", self.on_all, 1)
+        self.legend = None
+        self.create_subscription(String, "/semantic_map/legend", lambda m: setattr(self, "legend", m.data), 1)
 
     def on_match(self, m):
         self.n_match, self.t_match = m.width * m.height, time.time()
@@ -67,6 +72,29 @@ def main():
         if line in ("save", "clear"):
             r = node.call(f"/semantic_map/{line}", Trigger, Trigger.Request())
             print("  " + (r.message if r else "mapper not running?"))
+            continue
+        head, _, rest = line.partition(" ")
+        if head in ("classes", "conf"):
+            name, typ = ("classes", ParameterType.PARAMETER_STRING) if head == "classes" else ("min_conf", ParameterType.PARAMETER_DOUBLE)
+            if head == "conf":
+                try:
+                    val = ParameterValue(type=typ, double_value=float(rest))
+                except ValueError:
+                    print("  conf <number>, e.g. conf 0.3"); continue
+            else:
+                val = ParameterValue(type=typ, string_value=rest.strip())
+            req = SetParameters.Request(); req.parameters = [Parameter(name=name, value=val)]
+            r = node.call("/semantic_mapper/set_parameters", SetParameters, req)
+            print(f"  {name} = {rest.strip() or 'ontology'}" if r else "  mapper not running?")
+            continue
+        if line == "legend":
+            if not node.legend:
+                print("  no legend yet (block map: add the 'blocks' display in RViz, or wait a second)"); continue
+            import json
+            d = json.loads(node.legend)
+            for c in sorted(d["classes"], key=lambda c: -c["blocks"]):
+                r, g, b = c["rgb"]
+                print(f"  \033[48;2;{r};{g};{b}m    \033[0m {c['name']:<16} {c['blocks']} blocks")
             continue
         if line.split()[0] in ("t", "threshold") and len(line.split()) == 2:
             try:

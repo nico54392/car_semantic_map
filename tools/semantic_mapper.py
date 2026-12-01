@@ -18,6 +18,9 @@ Change what it looks for, any time (RViz updates within a second):
 
 Publishes
   /semantic_map/cloud      PointCloud2 (x y z intensity rgb), whole map, intensity = prompt score (0 with no prompt)
+  /semantic_map/blocks     PointCloud2, one cube per grid cell (render:=blocks): rgb = its class colour (cosine matrix
+                           blocks x classes, -p classes:="floor, wall, chair, mug"), intensity = confidence
+  /semantic_map/legend     std_msgs/String JSON: class -> colour, number of blocks
   /semantic_map/matches    PointCloud2, only points with score >= threshold
   /semantic_map/keyframes  PoseArray, where each keyframe was taken (the "track")
 Pose
@@ -158,6 +161,9 @@ class SemanticMapper(Node):
         self.prompt = P("prompt", "")
         self.threshold = P("threshold", 0.5)
         self.mode = P("mode", "prob")                          # prob | cosine
+        self.render = P("render", "blocks")                    # blocks: clouds at grid-cell centres (cubes) | points
+        self.classes = parse_classes(P("classes", ""))         # block classes, comma-separated ("" = ontology)
+        self.min_conf = P("min_conf", 0.0)                     # blocks less sure than this are drawn grey
         self.publish_rate = P("publish_rate", 1.0)
         self.out_dir = P("out_dir", str(Path.home() / "nico_ws" / "scenes" / time.strftime("live_%Y%m%d_%H%M%S")))
         self.add_on_set_parameters_callback(self.on_params)
@@ -192,6 +198,9 @@ class SemanticMapper(Node):
         self.pub_cloud = self.create_publisher(PointCloud2, "/semantic_map/cloud", 1)
         self.pub_match = self.create_publisher(PointCloud2, "/semantic_map/matches", 1)
         self.pub_kf = self.create_publisher(PoseArray, "/semantic_map/keyframes", 1)
+        self.pub_blocks = self.create_publisher(PointCloud2, "/semantic_map/blocks", 1)
+        self.pub_legend = self.create_publisher(String, "/semantic_map/legend", 1)
+        self.blocks_msg = self.legend_msg = None
         self.create_service(Trigger, "/semantic_map/save", self.srv_save)
         self.create_service(Trigger, "/semantic_map/clear", self.srv_clear)
         self.create_service(Trigger, "/semantic_map/snapshot", self.srv_snapshot)
@@ -210,6 +219,13 @@ class SemanticMapper(Node):
                 self.set_threshold(p.value, from_param=True)
             elif p.name == "mode":
                 self.mode, self.dirty = p.value, True
+            elif p.name == "classes":
+                self.classes, self.dirty = parse_classes(p.value), True
+                self.get_logger().info(f"block classes: {', '.join(self.classes) or 'ontology'}")
+            elif p.name == "min_conf":
+                self.min_conf, self.dirty = float(p.value), True
+            elif p.name == "render":
+                self.render, self.dirty = p.value, True
         return SetParametersResult(successful=True)
 
     def set_prompt(self, text, from_param=False):
@@ -369,10 +385,15 @@ class SemanticMapper(Node):
             empty = make_cloud(z3, z, np.zeros((0, 3), np.uint8), self.map_frame, self.get_clock().now().to_msg())
             self.pub_cloud.publish(empty); self.pub_match.publish(empty)
             self.pub_kf.publish(self.keyframe_msg([]))
+            self.pub_blocks.publish(empty)
             return
         if self.dirty:
             with self.lock:
-                pts, cols = self.map.points, self.map.colors
+                pts = self.map.centers if self.render == "blocks" else self.map.points
+                cols = self.map.colors
+                blocks = None
+                if self.pub_blocks.get_subscription_count() > 0 or self.pub_legend.get_subscription_count() > 0:
+                    blocks = self.map.classify_blocks(self.classes or None)
                 key = (self.prompt, self.mode, self.map.n, len(self.map.keyframes))
                 if self.prompt and key != self.score_key:
                     self.scores, dropped = self.map.score(self.prompt, self.mode)
@@ -387,10 +408,27 @@ class SemanticMapper(Node):
             m = s >= self.threshold if self.prompt else np.zeros(len(pts), bool)
             self.msgs = (make_cloud(pts, s, cols, self.map_frame, None), make_cloud(pts[m], s[m], cols[m], self.map_frame, None),
                          self.keyframe_msg(kfs))
+            if blocks is not None:
+                names, label, conf, margin, _ = blocks
+                pal = class_palette(len(names))
+                bcol = pal[label].copy()
+                bcol[conf < self.min_conf] = (110, 110, 110)
+                self.blocks_msg = make_cloud(self.map.centers if self.render == "blocks" else pts, conf, bcol,
+                                             self.map_frame, None)
+                counts = np.bincount(label[conf >= self.min_conf], minlength=len(names))
+                import json
+                self.legend_msg = String(data=json.dumps({
+                    "classes": [{"name": n, "rgb": pal[k].tolist(), "blocks": int(counts[k])} for k, n in enumerate(names)],
+                    "min_conf": self.min_conf, "voxel": self.map.voxel}))
         stamp = self.get_clock().now().to_msg()
         for msg, pub in zip(self.msgs, (self.pub_cloud, self.pub_match, self.pub_kf)):
             msg.header.stamp = stamp
             pub.publish(msg)
+        if self.blocks_msg is not None:
+            self.blocks_msg.header.stamp = stamp
+            self.pub_blocks.publish(self.blocks_msg)
+        if self.legend_msg is not None:
+            self.pub_legend.publish(self.legend_msg)
 
     def keyframe_msg(self, kfs):
         pa = PoseArray(); pa.header.frame_id = self.map_frame
@@ -437,6 +475,22 @@ class SemanticMapper(Node):
             self.last_kf, self.dirty = None, True
         res.success, res.message = True, "map cleared"
         return res
+
+
+def parse_classes(text):
+    return [c.strip().lower() for c in str(text).replace(";", ",").split(",") if c.strip()]
+
+
+# distinct, colourblind-friendly-ish colours for block classes (repeats after 20)
+_PALETTE = np.array([
+    (31, 119, 180), (255, 127, 14), (44, 160, 44), (214, 39, 40), (148, 103, 189), (140, 86, 75), (227, 119, 194),
+    (188, 189, 34), (23, 190, 207), (174, 199, 232), (255, 187, 120), (152, 223, 138), (255, 152, 150),
+    (197, 176, 213), (196, 156, 148), (247, 182, 210), (219, 219, 141), (158, 218, 229), (57, 59, 121), (99, 121, 57)],
+    np.uint8)
+
+
+def class_palette(k):
+    return _PALETTE[np.arange(k) % len(_PALETTE)]
 
 
 def depth_report(depth, dmin, dmax):
