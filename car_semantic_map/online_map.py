@@ -48,7 +48,8 @@ def to_np(x):
 class OnlineEmbeddingMap:
     def __init__(self, extractor=None, backbone="pe-b", voxel=0.1, max_depth=5.0, min_depth=0.2,
                  stride=4, ontology=ROOT / "config" / "ontology.json", temperature=100.0, synonym=0.85,
-                 weight="pixel", max_weight=0.0, edge=0.0):
+                 weight="pixel", max_weight=0.0, edge=0.0, carve=False, carve_margin=0.10, carve_min=2,
+                 carve_ratio=1.0):
         if weight not in ("pixel", "view", "view_depth"):
             raise ValueError(f"weight must be pixel, view or view_depth, not {weight!r}")
         self.weight, self.max_weight = weight, float(max_weight or 0.0)
@@ -65,6 +66,13 @@ class OnlineEmbeddingMap:
         self.count = np.zeros(0, np.int32)
         self.wsum = np.zeros(0, np.float64)  # accumulated weight (= count in pixel mode without forgetting)
         self.ijk = np.zeros((0, 3), np.int32)  # grid cell of each voxel (block map: cube at (ijk + 0.5) * voxel)
+        # free-space carving: a block seen THROUGH (depth lands clearly behind it) more often than it is seen as a
+        # surface is deleted (people who walked by, ghost walls in front of the real one)
+        self.carve, self.carve_margin = bool(carve), float(carve_margin)
+        self.carve_min, self.carve_ratio = int(carve_min), float(carve_ratio)
+        self.hits = np.zeros(0, np.int32)     # keyframes that saw a surface in the block
+        self.miss = np.zeros(0, np.int32)     # keyframes that saw through it
+        self.last_carved, self.carved = 0, 0
         self._block_cache = {}
         self.lsum = None                      # optional GT label votes (N, L) for evaluation
         self.n = 0
@@ -80,10 +88,12 @@ class OnlineEmbeddingMap:
         f = np.zeros((new, C), np.float32); c = np.zeros((new, 3), np.float32)
         p = np.zeros((new, 3), np.float64); k = np.zeros(new, np.int32); w = np.zeros(new, np.float64)
         g = np.zeros((new, 3), np.int32)
+        hi = np.zeros(new, np.int32); mi = np.zeros(new, np.int32)
         if cap:
             f[:cap], c[:cap], p[:cap], k[:cap], w[:cap] = self.fsum, self.csum, self.psum, self.count, self.wsum
-            g[:cap] = self.ijk
+            g[:cap], hi[:cap], mi[:cap] = self.ijk, self.hits, self.miss
         self.fsum, self.csum, self.psum, self.count, self.wsum, self.ijk = f, c, p, k, w, g
+        self.hits, self.miss = hi, mi
         if self.lsum is not None:
             l2 = np.zeros((new, self.lsum.shape[1]), np.float32); l2[:cap] = self.lsum; self.lsum = l2
 
@@ -109,6 +119,62 @@ class OnlineEmbeddingMap:
         pw = (np.asarray(T_world_cam) @ pc.T).T[:, :3]
         return pw, u.astype(int), v.astype(int), z
 
+    @staticmethod
+    def _key(cell):
+        cell = np.asarray(cell, np.int64)
+        return (cell[:, 0] + 2 ** 20) * 2 ** 42 + (cell[:, 1] + 2 ** 20) * 2 ** 21 + (cell[:, 2] + 2 ** 20)
+
+    def carve_view(self, depth, K, T_world_cam):
+        """count, for every block in view, whether this depth image sees THROUGH it; delete blocks that are seen
+        through more than they are seen. Returns #blocks deleted."""
+        self.last_carved = 0
+        if self.n == 0:
+            return 0
+        H, W = depth.shape
+        T_cw = np.linalg.inv(np.asarray(T_world_cam, float))
+        pc = self.points.astype(np.float64) @ T_cw[:3, :3].T + T_cw[:3, 3]
+        z = pc[:, 2]
+        cand = np.nonzero((z > self.min_depth) & (z < self.max_depth))[0]
+        if len(cand) == 0:
+            return 0
+        u = np.round(pc[cand, 0] / z[cand] * K[0, 0] + K[0, 2]).astype(int)
+        v = np.round(pc[cand, 1] / z[cand] * K[1, 1] + K[1, 2]).astype(int)
+        b = 2
+        inside = (u >= b) & (u < W - b) & (v >= b) & (v < H - b)
+        cand, u, v = cand[inside], u[inside], v[inside]
+        # the nearest valid depth around the pixel: at object edges this is the foreground, so edges don't carve
+        d = np.where(np.isfinite(depth) & (depth > 0), depth, np.inf).astype(np.float32)
+        pad = np.pad(d, 1, mode="edge")
+        dmin = np.min(np.stack([pad[1 + dy:1 + dy + H, 1 + dx:1 + dx + W] for dy in (-1, 0, 1) for dx in (-1, 0, 1)]), 0)
+        dm = dmin[v, u]
+        zc = z[cand]
+        margin = self.carve_margin + 0.02 * zc
+        through = np.isfinite(dm) & (dm < self.max_depth) & (dm - zc > margin)
+        rows = cand[through]
+        self.miss[rows] += 1
+        bad = rows[(self.miss[rows] >= self.carve_min) & (self.miss[rows] > self.carve_ratio * self.hits[rows])]
+        if len(bad):
+            self.remove(bad)
+        self.last_carved = len(bad)
+        self.carved += len(bad)
+        return len(bad)
+
+    def remove(self, rows):
+        """delete blocks (rows) and compact the arrays"""
+        keep = np.ones(self.n, bool)
+        keep[np.asarray(rows)] = False
+        k = np.nonzero(keep)[0]
+        m = len(k)
+        for name in ("fsum", "csum", "psum", "count", "wsum", "ijk", "hits", "miss", "lsum"):
+            a = getattr(self, name)
+            if a is not None and len(a):
+                a[:m] = a[k]
+                a[m:self.n] = 0
+        self.n = m
+        self.index = dict(zip(self._key(self.ijk[:m]).tolist(), range(m)))
+        self._class_cache.clear()
+        self._block_cache.clear()
+
     def insert(self, rgb, depth, K, T_world_cam, features=None, labels=None, n_labels=None):
         """Add one keyframe. rgb HxWx3 uint8, depth HxW metres (same size as rgb, i.e. aligned).
         features: optional precomputed [C,h,w] (else the extractor runs on rgb).
@@ -118,6 +184,8 @@ class OnlineEmbeddingMap:
             features = to_np(f)
         C, h, w = features.shape
         H, W = depth.shape
+        if self.carve:
+            self.carve_view(depth, K, T_world_cam)
         pw, u, v, z = self.backproject(depth, K, T_world_cam)
         if len(pw) == 0:
             return 0
@@ -125,7 +193,7 @@ class OnlineEmbeddingMap:
         feat = features[:, fv, fu].T.astype(np.float32)
         col = rgb[v, u].astype(np.float32) if rgb is not None else np.zeros((len(u), 3), np.float32)
         cell = np.floor(pw / self.voxel).astype(np.int64)
-        key = (cell[:, 0] + 2 ** 20) * 2 ** 42 + (cell[:, 1] + 2 ** 20) * 2 ** 21 + (cell[:, 2] + 2 ** 20)
+        key = self._key(cell)
         uk, first, inv = np.unique(key, return_index=True, return_inverse=True)
         inv = inv.reshape(-1)
         rows = np.empty(len(uk), np.int64)
@@ -156,6 +224,7 @@ class OnlineEmbeddingMap:
         np.add.at(self.psum, r, pw * ws[:, None])
         np.add.at(self.wsum, r, ws)
         np.add.at(self.count, r, 1)
+        self.hits[rows] += 1                                # one view per block
         if self.max_weight > 0:                             # forget: keep each voxel's weight <= max_weight
             over = rows[self.wsum[rows] > self.max_weight]
             if len(over):

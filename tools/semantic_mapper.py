@@ -150,6 +150,10 @@ class SemanticMapper(Node):
         self.max_pending = int(P("max_pending", 60))
         self.max_rot_speed = P("max_rot_speed", 60.0)          # deg/s: skip frames taken while turning faster (blur)
         self.edge = P("edge", 0.05)                            # drop depth pixels at object edges (relative jump), 0 = off
+        self.carve = P("carve", True)                          # delete blocks the camera sees through (people who left)
+        self.carve_margin = P("carve_margin", 0.10)            # m (+2% of range) the depth must land behind a block
+        self.carve_min = P("carve_min", 2)                     # see-through views needed before a block can go
+        self.carve_ratio = P("carve_ratio", 1.0)               # ... and more of them than views that saw it
         self.labels_topic = P("labels_topic", "")              # Unity GT: /camera/labels/image_raw (RGBDPublisher + GTLabels)
         self.classes_topic = P("classes_topic", "/camera/labels/classes")
         self.kf_dist = P("kf_dist", 0.3)
@@ -172,7 +176,9 @@ class SemanticMapper(Node):
         from car_semantic_map.clip_features import make_extractor
         self.map = OnlineEmbeddingMap(make_extractor(self.backbone), backbone=self.backbone, voxel=self.voxel,
                                       max_depth=self.max_depth, stride=self.stride,
-                                      weight=self.weight, max_weight=self.max_weight, edge=self.edge)
+                                      weight=self.weight, max_weight=self.max_weight, edge=self.edge,
+                                      carve=self.carve, carve_margin=self.carve_margin, carve_min=int(self.carve_min),
+                                      carve_ratio=self.carve_ratio)
         self.lock = threading.Lock()
         self.jobs = queue.Queue(maxsize=1)                     # newest keyframe only; PE-B runs in a worker
         self.last_kf, self.t_last_kf, self.cam_pose = None, 0.0, None
@@ -373,7 +379,8 @@ class SemanticMapper(Node):
                     if "rec" not in self.warned:
                         self.warned.add("rec"); self.get_logger().warn(f"could not record keyframes: {e}")
             lag = "" if self.lag is None else f", pose lag {self.lag:.1f} s"
-            self.get_logger().info(f"keyframe {k}: +{n} pts, {self.map.n} voxels, {time.time() - t0:.2f} s{lag} | "
+            carved = f", -{self.map.last_carved} carved" if self.map.last_carved else ""
+            self.get_logger().info(f"keyframe {k}: +{n} pts, {self.map.n} voxels{carved}, {time.time() - t0:.2f} s{lag} | "
                                    + depth_report(depth, self.map.min_depth, self.max_depth))
 
     # ---- output
@@ -471,7 +478,9 @@ class SemanticMapper(Node):
         with self.lock:
             self.map = OnlineEmbeddingMap(self.map.ex, backbone=self.backbone, voxel=self.voxel,
                                           max_depth=self.max_depth, stride=self.stride,
-                                      weight=self.weight, max_weight=self.max_weight, edge=self.edge)
+                                      weight=self.weight, max_weight=self.max_weight, edge=self.edge,
+                                      carve=self.carve, carve_margin=self.carve_margin, carve_min=int(self.carve_min),
+                                      carve_ratio=self.carve_ratio)
             self.last_kf, self.dirty = None, True
         res.success, res.message = True, "map cleared"
         return res
