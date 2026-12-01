@@ -34,22 +34,30 @@ RViz: "blocks: class colours" is on by default. Set its **Size (m)** to the map'
 - Per-block class histogram over time instead of one fused embedding (robust to one bad view)
 - Export the block grid (ijk, class, confidence) to the control grid / Nav2
 
-## Removing things that left (free-space carving)
+## Removing things that left
 
-People who walked by, a chair that got moved, a ghost wall in front of the real one: each block counts the
-keyframes that saw a surface in it (hits) and the keyframes whose depth landed clearly *behind* it (misses: the
-camera saw through it, so whatever was there is gone). A block with at least `carve_min` misses and more misses
-than `carve_ratio` x hits is deleted. "Clearly behind" = more than `carve_margin` + 2 % of the range; the nearest
-depth in a 3x3 neighbourhood is used so object edges never carve, and blocks hidden behind something closer are
-never touched (no information there). On by default in the mapper (`-p carve:=false` turns it off); the keyframe
-log shows `-N carved`.
+Two mechanisms, both on by default in the mapper:
+
+**People filter (`exclude`)**: every image patch is classified against the block classes (or the ontology) using
+the PE features the mapper computes anyway; patches whose class is `person` (plus a one-patch border) never enter
+the map. Standing or walking, people don't leave traces. `-p exclude:="person, dog"` for more classes,
+`-p exclude:=""` turns it off, `-p exclude_margin:=0.02` only drops patches that are clearly people. The keyframe log
+shows `N% of pixels excluded (person)`.
+
+**Free-space carving (`carve`)**: for everything else that moves (chairs, doors, a ghost wall in front of the real
+one). A block whose depth lands clearly *behind* it (the camera sees through it: whatever was there is gone) in
+`carve_min` views in a row, with no view seeing it as a surface in between, is deleted. "Clearly behind" = more
+than `carve_margin` + 2 % of the range, including background beyond `max_depth`; the nearest depth in a 3x3
+neighbourhood is used so object edges never carve; blocks hidden behind something closer are never touched. The
+keyframe log shows `-N carved`.
 
 | param | default | meaning |
 |---|---|---|
-| `carve` | true | on/off |
+| `exclude` | person | classes never mapped, comma-separated; "" = off |
+| `exclude_margin` | 0.0 | cosine lead the excluded class needs over the runner-up |
+| `carve` | true | free-space carving on/off |
 | `carve_margin` | 0.10 | m (+2 % of range) the depth must land behind a block to count as seen-through |
-| `carve_min` | 2 | see-through views before a block can go |
-| `carve_ratio` | 1.0 | and more see-through views than ratio x views that saw it |
+| `carve_min` | 3 | see-through views in a row before a block goes |
 
-It removes ghosts *in front of* the real surface. A ghost *behind* a real wall is never seen through (the wall
+Carving removes ghosts *in front of* a real surface. A ghost *behind* a real wall is never seen through (the wall
 hides it); re-fusing with RTAB-Map's loop-closure-corrected poses is the fix for those.

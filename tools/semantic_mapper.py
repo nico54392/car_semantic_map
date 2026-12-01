@@ -152,8 +152,9 @@ class SemanticMapper(Node):
         self.edge = P("edge", 0.05)                            # drop depth pixels at object edges (relative jump), 0 = off
         self.carve = P("carve", True)                          # delete blocks the camera sees through (people who left)
         self.carve_margin = P("carve_margin", 0.10)            # m (+2% of range) the depth must land behind a block
-        self.carve_min = P("carve_min", 2)                     # see-through views needed before a block can go
-        self.carve_ratio = P("carve_ratio", 1.0)               # ... and more of them than views that saw it
+        self.carve_min = P("carve_min", 3)                     # see-through views in a row before a block goes
+        self.exclude = P("exclude", "person")                  # classes never mapped (dynamic things), "" = off
+        self.exclude_margin = P("exclude_margin", 0.0)         # cosine lead the excluded class needs over the next
         self.labels_topic = P("labels_topic", "")              # Unity GT: /camera/labels/image_raw (RGBDPublisher + GTLabels)
         self.classes_topic = P("classes_topic", "/camera/labels/classes")
         self.kf_dist = P("kf_dist", 0.3)
@@ -178,7 +179,8 @@ class SemanticMapper(Node):
                                       max_depth=self.max_depth, stride=self.stride,
                                       weight=self.weight, max_weight=self.max_weight, edge=self.edge,
                                       carve=self.carve, carve_margin=self.carve_margin, carve_min=int(self.carve_min),
-                                      carve_ratio=self.carve_ratio)
+                                      exclude=parse_classes(self.exclude),
+                                      exclude_vocab=self.classes or None, exclude_margin=self.exclude_margin)
         self.lock = threading.Lock()
         self.jobs = queue.Queue(maxsize=1)                     # newest keyframe only; PE-B runs in a worker
         self.last_kf, self.t_last_kf, self.cam_pose = None, 0.0, None
@@ -227,6 +229,7 @@ class SemanticMapper(Node):
                 self.mode, self.dirty = p.value, True
             elif p.name == "classes":
                 self.classes, self.dirty = parse_classes(p.value), True
+                self.map.exclude_vocab = self.classes or None
                 self.get_logger().info(f"block classes: {', '.join(self.classes) or 'ontology'}")
             elif p.name == "min_conf":
                 self.min_conf, self.dirty = float(p.value), True
@@ -380,6 +383,8 @@ class SemanticMapper(Node):
                         self.warned.add("rec"); self.get_logger().warn(f"could not record keyframes: {e}")
             lag = "" if self.lag is None else f", pose lag {self.lag:.1f} s"
             carved = f", -{self.map.last_carved} carved" if self.map.last_carved else ""
+            if self.map.last_excluded >= 0.01:
+                carved += f", {100 * self.map.last_excluded:.0f}% of pixels excluded ({', '.join(self.map.exclude)})"
             self.get_logger().info(f"keyframe {k}: +{n} pts, {self.map.n} voxels{carved}, {time.time() - t0:.2f} s{lag} | "
                                    + depth_report(depth, self.map.min_depth, self.max_depth))
 
@@ -480,7 +485,8 @@ class SemanticMapper(Node):
                                           max_depth=self.max_depth, stride=self.stride,
                                       weight=self.weight, max_weight=self.max_weight, edge=self.edge,
                                       carve=self.carve, carve_margin=self.carve_margin, carve_min=int(self.carve_min),
-                                      carve_ratio=self.carve_ratio)
+                                      exclude=parse_classes(self.exclude),
+                                      exclude_vocab=self.classes or None, exclude_margin=self.exclude_margin)
             self.last_kf, self.dirty = None, True
         res.success, res.message = True, "map cleared"
         return res

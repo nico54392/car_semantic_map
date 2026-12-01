@@ -48,8 +48,8 @@ def to_np(x):
 class OnlineEmbeddingMap:
     def __init__(self, extractor=None, backbone="pe-b", voxel=0.1, max_depth=5.0, min_depth=0.2,
                  stride=4, ontology=ROOT / "config" / "ontology.json", temperature=100.0, synonym=0.85,
-                 weight="pixel", max_weight=0.0, edge=0.0, carve=False, carve_margin=0.10, carve_min=2,
-                 carve_ratio=1.0):
+                 weight="pixel", max_weight=0.0, edge=0.0, carve=False, carve_margin=0.10, carve_min=3,
+                 carve_ratio=None, exclude=(), exclude_vocab=None, exclude_margin=0.0, exclude_grow=1):
         if weight not in ("pixel", "view", "view_depth"):
             raise ValueError(f"weight must be pixel, view or view_depth, not {weight!r}")
         self.weight, self.max_weight = weight, float(max_weight or 0.0)
@@ -66,13 +66,19 @@ class OnlineEmbeddingMap:
         self.count = np.zeros(0, np.int32)
         self.wsum = np.zeros(0, np.float64)  # accumulated weight (= count in pixel mode without forgetting)
         self.ijk = np.zeros((0, 3), np.int32)  # grid cell of each voxel (block map: cube at (ijk + 0.5) * voxel)
-        # free-space carving: a block seen THROUGH (depth lands clearly behind it) more often than it is seen as a
-        # surface is deleted (people who walked by, ghost walls in front of the real one)
-        self.carve, self.carve_margin = bool(carve), float(carve_margin)
-        self.carve_min, self.carve_ratio = int(carve_min), float(carve_ratio)
+        # free-space carving: a block seen THROUGH (depth lands clearly behind it) in carve_min views in a row,
+        # with no view seeing it as a surface in between, is deleted (things that left, ghost walls in front)
+        self.carve, self.carve_margin, self.carve_min = bool(carve), float(carve_margin), int(carve_min)
         self.hits = np.zeros(0, np.int32)     # keyframes that saw a surface in the block
-        self.miss = np.zeros(0, np.int32)     # keyframes that saw through it
+        self.miss = np.zeros(0, np.int32)     # see-through views since the last time it was seen
         self.last_carved, self.carved = 0, 0
+        # dynamic-class filter: image patches classified as one of `exclude` (e.g. person) never enter the map.
+        # Each patch is classified against exclude_vocab (e.g. the block classes; default ontology + exclude),
+        # winner must beat the runner-up by exclude_margin (cosine); the mask grows by exclude_grow patches.
+        self.exclude = [c.strip().lower() for c in exclude if c.strip()]
+        self.exclude_vocab = exclude_vocab
+        self.exclude_margin, self.exclude_grow = float(exclude_margin), int(exclude_grow)
+        self.last_excluded = 0.0
         self._block_cache = {}
         self.lsum = None                      # optional GT label votes (N, L) for evaluation
         self.n = 0
@@ -149,10 +155,10 @@ class OnlineEmbeddingMap:
         dm = dmin[v, u]
         zc = z[cand]
         margin = self.carve_margin + 0.02 * zc
-        through = np.isfinite(dm) & (dm < self.max_depth) & (dm - zc > margin)
+        through = np.isfinite(dm) & (dm - zc > margin)          # far background (even past max_depth) counts
         rows = cand[through]
         self.miss[rows] += 1
-        bad = rows[(self.miss[rows] >= self.carve_min) & (self.miss[rows] > self.carve_ratio * self.hits[rows])]
+        bad = rows[self.miss[rows] >= self.carve_min]
         if len(bad):
             self.remove(bad)
         self.last_carved = len(bad)
@@ -175,6 +181,26 @@ class OnlineEmbeddingMap:
         self._class_cache.clear()
         self._block_cache.clear()
 
+    def exclude_mask(self, features):
+        """(h, w) bool: patches whose class is one of self.exclude (dynamic things, e.g. people)."""
+        C, h, w = features.shape
+        vocab = list(self.exclude_vocab) if self.exclude_vocab else list(self.onto)
+        vocab = vocab + [c for c in self.exclude if c not in vocab]
+        names, Q, own = self._classes(vocab=vocab)
+        F = features.reshape(C, -1).T.astype(np.float32)
+        F /= np.maximum(np.linalg.norm(F, axis=1, keepdims=True), 1e-8)
+        sims = F @ Q.T
+        S = np.stack([sims[:, own == k].max(1) for k in range(len(names))], 1)
+        lab = S.argmax(1)
+        top2 = np.sort(S, 1)[:, -2:]
+        ex = np.isin(lab, [names.index(c) for c in self.exclude if c in names]) & (top2[:, 1] - top2[:, 0] >= self.exclude_margin)
+        m = ex.reshape(h, w)
+        for _ in range(self.exclude_grow):                 # one patch of margin around people (edges, hair, arms)
+            g = m.copy()
+            g[1:] |= m[:-1]; g[:-1] |= m[1:]; g[:, 1:] |= m[:, :-1]; g[:, :-1] |= m[:, 1:]
+            m = g
+        return m
+
     def insert(self, rgb, depth, K, T_world_cam, features=None, labels=None, n_labels=None):
         """Add one keyframe. rgb HxWx3 uint8, depth HxW metres (same size as rgb, i.e. aligned).
         features: optional precomputed [C,h,w] (else the extractor runs on rgb).
@@ -190,6 +216,14 @@ class OnlineEmbeddingMap:
         if len(pw) == 0:
             return 0
         fu = np.clip((u * w) // W, 0, w - 1); fv = np.clip((v * h) // H, 0, h - 1)
+        self.last_excluded = 0.0
+        if self.exclude:
+            keep = ~self.exclude_mask(features)[fv, fu]
+            self.last_excluded = 1.0 - keep.mean()
+            pw, u, v, z, fu, fv = pw[keep], u[keep], v[keep], z[keep], fu[keep], fv[keep]
+            if len(pw) == 0:
+                self.keyframes.append(np.asarray(T_world_cam, float))
+                return 0
         feat = features[:, fv, fu].T.astype(np.float32)
         col = rgb[v, u].astype(np.float32) if rgb is not None else np.zeros((len(u), 3), np.float32)
         cell = np.floor(pw / self.voxel).astype(np.int64)
@@ -225,6 +259,7 @@ class OnlineEmbeddingMap:
         np.add.at(self.wsum, r, ws)
         np.add.at(self.count, r, 1)
         self.hits[rows] += 1                                # one view per block
+        self.miss[rows] = 0                                 # seen again: the see-through streak restarts
         if self.max_weight > 0:                             # forget: keep each voxel's weight <= max_weight
             over = rows[self.wsum[rows] > self.max_weight]
             if len(over):
