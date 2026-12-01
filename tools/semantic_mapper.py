@@ -394,9 +394,9 @@ class SemanticMapper(Node):
                 blocks = None
                 if self.pub_blocks.get_subscription_count() > 0 or self.pub_legend.get_subscription_count() > 0:
                     blocks = self.map.classify_blocks(self.classes or None)
-                key = (self.prompt, self.mode, self.map.n, len(self.map.keyframes))
+                key = (self.prompt, self.mode, tuple(self.classes), self.map.n, len(self.map.keyframes))
                 if self.prompt and key != self.score_key:
-                    self.scores, dropped = self.map.score(self.prompt, self.mode)
+                    self.scores, dropped = self.map.score(self.prompt, self.mode, self.classes or None)
                     self.score_key = key
                     hit = (self.scores >= self.threshold).sum()
                     self.get_logger().info(f'"{self.prompt}": {hit} / {len(pts)} points >= {self.threshold:.2f} '
@@ -413,7 +413,7 @@ class SemanticMapper(Node):
                 pal = class_palette(len(names))
                 bcol = pal[label].copy()
                 bcol[conf < self.min_conf] = (110, 110, 110)
-                self.blocks_msg = make_cloud(self.map.centers if self.render == "blocks" else pts, conf, bcol,
+                self.blocks_msg = make_cloud(pts, conf, bcol,            # pts: read under the lock, same length as conf
                                              self.map_frame, None)
                 counts = np.bincount(label[conf >= self.min_conf], minlength=len(names))
                 import json

@@ -200,11 +200,13 @@ class OnlineEmbeddingMap:
         q = self.ex.query_features(prompts)
         return to_np(q)
 
-    def _classes(self, exclude=()):
-        key = tuple(sorted(exclude))
+    def _classes(self, exclude=(), vocab=None):
+        """competing classes: the ontology, or a free-text list (vocab, e.g. the block classes)"""
+        vocab = tuple(c.strip().lower() for c in vocab if c.strip()) if vocab else None
+        key = (tuple(sorted(exclude)), vocab)
         if key not in self._class_cache:
-            names = [n for n in self.onto if n not in exclude]
-            Q, own = self.ex.class_features([self.onto[n].get("prompts", [n]) for n in names])
+            names = [n for n in (vocab or self.onto) if n not in exclude]
+            Q, own = self.ex.class_features([self.onto[n].get("prompts", [n]) if n in self.onto else [n] for n in names])
             self._class_cache[key] = (names, to_np(Q), np.asarray(own))
         return self._class_cache[key]
 
@@ -233,9 +235,10 @@ class OnlineEmbeddingMap:
         self._block_cache.clear(); self._block_cache[key] = out
         return out
 
-    def score(self, prompt, mode="prob"):
-        """per-voxel score for a prompt. mode 'prob': P(prompt beats every ontology class), 0..1
-        (classes that are near-synonyms of the prompt don't compete). 'cosine': raw similarity."""
+    def score(self, prompt, mode="prob", classes=None):
+        """per-voxel score for a prompt. mode 'prob': P(prompt beats every competing class), 0..1
+        (classes that are near-synonyms of the prompt don't compete). 'cosine': raw similarity.
+        classes: free-text competing classes (e.g. an indoor list); default the ontology."""
         F = self.features
         if len(F) == 0:
             return np.zeros(0, np.float32), []
@@ -244,12 +247,12 @@ class OnlineEmbeddingMap:
         t = (F @ tq.T).max(1)
         if mode == "cosine":
             return t.astype(np.float32), []
-        names, Q, own = self._classes()
+        names, Q, own = self._classes(vocab=classes)
         csim = np.array([(Q[own == k] @ tq.T).max() for k in range(len(names))])
-        drop = {names[k] for k in np.nonzero(csim >= self.synonym)[0]} | ({prompt} if prompt in self.onto else set())
+        drop = {names[k] for k in np.nonzero(csim >= self.synonym)[0]} | ({prompt} if prompt in names else set())
         if len(drop) >= len(names):
             drop = set()
-        names2, Q2, own2 = self._classes(exclude=drop)
+        names2, Q2, own2 = self._classes(exclude=drop, vocab=classes)
         sims = F @ Q2.T
         neg = np.stack([sims[:, own2 == k].max(1) for k in range(len(names2))], 1)
         logits = np.concatenate([t[:, None], neg], 1) * self.T
