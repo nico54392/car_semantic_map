@@ -49,7 +49,8 @@ class OnlineEmbeddingMap:
     def __init__(self, extractor=None, backbone="pe-b", voxel=0.1, max_depth=5.0, min_depth=0.2,
                  stride=4, ontology=ROOT / "config" / "ontology.json", temperature=100.0, synonym=0.85,
                  weight="pixel", max_weight=0.0, edge=0.0, carve=False, carve_margin=0.10, carve_min=3,
-                 carve_ratio=None, exclude=(), exclude_vocab=None, exclude_margin=0.0, exclude_grow=1):
+                 carve_ratio=None, exclude=(), exclude_vocab=None, exclude_margin=0.0, exclude_grow=1,
+                 transient=(), transient_ttl=10):
         if weight not in ("pixel", "view", "view_depth"):
             raise ValueError(f"weight must be pixel, view or view_depth, not {weight!r}")
         self.weight, self.max_weight = weight, float(max_weight or 0.0)
@@ -79,6 +80,13 @@ class OnlineEmbeddingMap:
         self.exclude_vocab = exclude_vocab
         self.exclude_margin, self.exclude_grow = float(exclude_margin), int(exclude_grow)
         self.last_excluded = 0.0
+        # transient classes (e.g. person): mapped while seen, but a block that is mostly `transient` expires when
+        # no keyframe has seen it for transient_ttl keyframes, and one see-through view deletes it
+        self.transient = [c.strip().lower() for c in transient if c.strip()]
+        self.transient_ttl = int(transient_ttl)
+        self.last_hit = np.zeros(0, np.int32)   # keyframe index that last saw the block
+        self.dyn = np.zeros(0, np.int32)        # views in which the block was mostly a transient class
+        self.last_expired = 0
         self._block_cache = {}
         self.lsum = None                      # optional GT label votes (N, L) for evaluation
         self.n = 0
@@ -95,11 +103,13 @@ class OnlineEmbeddingMap:
         p = np.zeros((new, 3), np.float64); k = np.zeros(new, np.int32); w = np.zeros(new, np.float64)
         g = np.zeros((new, 3), np.int32)
         hi = np.zeros(new, np.int32); mi = np.zeros(new, np.int32)
+        lh = np.zeros(new, np.int32); dy = np.zeros(new, np.int32)
         if cap:
             f[:cap], c[:cap], p[:cap], k[:cap], w[:cap] = self.fsum, self.csum, self.psum, self.count, self.wsum
             g[:cap], hi[:cap], mi[:cap] = self.ijk, self.hits, self.miss
+            lh[:cap], dy[:cap] = self.last_hit, self.dyn
         self.fsum, self.csum, self.psum, self.count, self.wsum, self.ijk = f, c, p, k, w, g
-        self.hits, self.miss = hi, mi
+        self.hits, self.miss, self.last_hit, self.dyn = hi, mi, lh, dy
         if self.lsum is not None:
             l2 = np.zeros((new, self.lsum.shape[1]), np.float32); l2[:cap] = self.lsum; self.lsum = l2
 
@@ -158,7 +168,8 @@ class OnlineEmbeddingMap:
         through = np.isfinite(dm) & (dm - zc > margin)          # far background (even past max_depth) counts
         rows = cand[through]
         self.miss[rows] += 1
-        bad = rows[self.miss[rows] >= self.carve_min]
+        tr = self.is_transient(rows)
+        bad = rows[(self.miss[rows] >= self.carve_min) | (tr & (self.miss[rows] >= 1))]
         if len(bad):
             self.remove(bad)
         self.last_carved = len(bad)
@@ -171,7 +182,7 @@ class OnlineEmbeddingMap:
         keep[np.asarray(rows)] = False
         k = np.nonzero(keep)[0]
         m = len(k)
-        for name in ("fsum", "csum", "psum", "count", "wsum", "ijk", "hits", "miss", "lsum"):
+        for name in ("fsum", "csum", "psum", "count", "wsum", "ijk", "hits", "miss", "last_hit", "dyn", "lsum"):
             a = getattr(self, name)
             if a is not None and len(a):
                 a[:m] = a[k]
@@ -181,11 +192,16 @@ class OnlineEmbeddingMap:
         self._class_cache.clear()
         self._block_cache.clear()
 
-    def exclude_mask(self, features):
-        """(h, w) bool: patches whose class is one of self.exclude (dynamic things, e.g. people)."""
+    def is_transient(self, rows):
+        """blocks that were mostly a transient class (e.g. person) in the views that saw them"""
+        return 2 * self.dyn[rows] > self.hits[rows]
+
+    def exclude_mask(self, features, classes=None):
+        """(h, w) bool: patches whose class is one of `classes` (default self.exclude)."""
+        classes = self.exclude if classes is None else classes
         C, h, w = features.shape
         vocab = list(self.exclude_vocab) if self.exclude_vocab else list(self.onto)
-        vocab = vocab + [c for c in self.exclude if c not in vocab]
+        vocab = vocab + [c for c in classes if c not in vocab]
         names, Q, own = self._classes(vocab=vocab)
         F = features.reshape(C, -1).T.astype(np.float32)
         F /= np.maximum(np.linalg.norm(F, axis=1, keepdims=True), 1e-8)
@@ -193,7 +209,7 @@ class OnlineEmbeddingMap:
         S = np.stack([sims[:, own == k].max(1) for k in range(len(names))], 1)
         lab = S.argmax(1)
         top2 = np.sort(S, 1)[:, -2:]
-        ex = np.isin(lab, [names.index(c) for c in self.exclude if c in names]) & (top2[:, 1] - top2[:, 0] >= self.exclude_margin)
+        ex = np.isin(lab, [names.index(c) for c in classes if c in names]) & (top2[:, 1] - top2[:, 0] >= self.exclude_margin)
         m = ex.reshape(h, w)
         for _ in range(self.exclude_grow):                 # one patch of margin around people (edges, hair, arms)
             g = m.copy()
@@ -224,6 +240,7 @@ class OnlineEmbeddingMap:
             if len(pw) == 0:
                 self.keyframes.append(np.asarray(T_world_cam, float))
                 return 0
+        tmask = self.exclude_mask(features, self.transient)[fv, fu] if self.transient else None
         feat = features[:, fv, fu].T.astype(np.float32)
         col = rgb[v, u].astype(np.float32) if rgb is not None else np.zeros((len(u), 3), np.float32)
         cell = np.floor(pw / self.voxel).astype(np.int64)
@@ -260,6 +277,11 @@ class OnlineEmbeddingMap:
         np.add.at(self.count, r, 1)
         self.hits[rows] += 1                                # one view per block
         self.miss[rows] = 0                                 # seen again: the see-through streak restarts
+        kf = len(self.keyframes)
+        self.last_hit[rows] = kf
+        if tmask is not None:
+            frac = np.bincount(inv, tmask.astype(np.float64), minlength=len(uk)) / np.bincount(inv, minlength=len(uk))
+            self.dyn[rows] += (frac > 0.5).astype(np.int32)
         if self.max_weight > 0:                             # forget: keep each voxel's weight <= max_weight
             over = rows[self.wsum[rows] > self.max_weight]
             if len(over):
@@ -275,6 +297,13 @@ class OnlineEmbeddingMap:
         self.keyframes.append(np.asarray(T_world_cam, float))
         self._class_cache.clear()
         self._block_cache.clear()
+        self.last_expired = 0
+        if self.transient and self.n:                       # transient blocks nobody has seen for a while
+            allr = np.arange(self.n)
+            old = allr[self.is_transient(allr) & (kf - self.last_hit[:self.n] >= self.transient_ttl)]
+            if len(old):
+                self.remove(old)
+                self.last_expired = len(old)
         return len(pw)
 
     # ------------------------------------------------------------------ reading

@@ -38,11 +38,16 @@ RViz: "blocks: class colours" is on by default. Set its **Size (m)** to the map'
 
 Two mechanisms, both on by default in the mapper:
 
-**People filter (`exclude`)**: every image patch is classified against the block classes (or the ontology) using
-the PE features the mapper computes anyway; patches whose class is `person` (plus a one-patch border) never enter
-the map. Standing or walking, people don't leave traces. `-p exclude:="person, dog"` for more classes,
-`-p exclude:=""` turns it off, `-p exclude_margin:=0.02` only drops patches that are clearly people. The keyframe log
-shows `N% of pixels excluded (person)`.
+**Transient classes (`transient`, default `person`)**: every image patch is classified against the block classes
+(or the ontology) with the PE features the mapper computes anyway. People ARE mapped, but a block that was mostly
+`person` in the views that saw it is transient: it expires when no keyframe has seen it for `transient_ttl`
+keyframes, and a single see-through view deletes it. Someone standing in view stays; when they walk off, one look
+at the empty spot clears them (their new position appears as they move). The keyframe log shows
+`-N expired (person)`. Looking away for `transient_ttl` keyframes also clears them (a person you no longer see is
+not trusted to still be there).
+
+**Exclude (`exclude`, default off)**: the hard version, those classes never enter the map at all.
+`-p exclude:="person"`. Log: `N% of pixels excluded`.
 
 **Free-space carving (`carve`)**: for everything else that moves (chairs, doors, a ghost wall in front of the real
 one). A block whose depth lands clearly *behind* it (the camera sees through it: whatever was there is gone) in
@@ -53,8 +58,10 @@ keyframe log shows `-N carved`.
 
 | param | default | meaning |
 |---|---|---|
-| `exclude` | person | classes never mapped, comma-separated; "" = off |
-| `exclude_margin` | 0.0 | cosine lead the excluded class needs over the runner-up |
+| `transient` | person | classes mapped only while seen (expire, carve on one see-through), "" = off |
+| `transient_ttl` | 10 | keyframes without a view before a transient block expires |
+| `exclude` | "" | classes never mapped at all |
+| `exclude_margin` | 0.0 | cosine lead a transient/excluded class needs over the runner-up |
 | `carve` | true | free-space carving on/off |
 | `carve_margin` | 0.10 | m (+2 % of range) the depth must land behind a block to count as seen-through |
 | `carve_min` | 3 | see-through views in a row before a block goes |
