@@ -65,6 +65,8 @@ def mapper(context):
     for k in ("kf_angle", "kf_dist", "kf_period", "kf_still", "max_weight", "voxel"):
         args += ["-p", f"{k}:={float(LaunchConfiguration(k).perform(context))}"]
     args += ["-p", f"weight:={LaunchConfiguration('weight').perform(context)}"]
+    if LaunchConfiguration("classes").perform(context):
+        args += ["-p", f"classes:={LaunchConfiguration('classes').perform(context)}"]
     return [ExecuteProcess(cmd=args, env=env, output="screen", name="semantic_mapper")]
 
 
@@ -132,6 +134,7 @@ def generate_launch_description():
         DeclareLaunchArgument("usb2", default_value="false"),
         DeclareLaunchArgument("imu", default_value="false"),
         DeclareLaunchArgument("voxel", default_value="0.04"),
+        DeclareLaunchArgument("classes", default_value=""),   # block classes, e.g. "floor, wall, table, chair, mug"
         DeclareLaunchArgument("profile", default_value="640x480x30"),
         DeclareLaunchArgument("viz", default_value="false"),
         DeclareLaunchArgument("initial_reset", default_value="false"),   # true = hardware reset at start (stuck camera)
