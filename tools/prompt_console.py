@@ -8,7 +8,9 @@ No conda needed (only ROS):
 
 At the prompt:
     chair                 look for "chair" (RViz recolours the map, matches = red boxes)
-    t 0.4                 threshold (default the mapper's, 0.5)
+    t 0.4                 threshold for the red matches (default 0.5)
+    mode cosine           score = raw cosine similarity (heatmap of the plain similarity)
+    mode prob             score = probability the prompt beats the other classes (default)
     classes floor, wall, table, chair, mug     block classes (cosine matrix); "classes" alone = ontology
     legend                class colours + how many blocks each (block map)
     conf 0.3              blocks less confident than this go grey
@@ -74,6 +76,15 @@ def main():
             print("  " + (r.message if r else "mapper not running?"))
             continue
         head, _, rest = line.partition(" ")
+        if head == "mode":
+            if rest.strip() not in ("cosine", "prob"):
+                print("  mode cosine | mode prob"); continue
+            req = SetParameters.Request()
+            req.parameters = [Parameter(name="mode", value=ParameterValue(type=ParameterType.PARAMETER_STRING,
+                                                                          string_value=rest.strip()))]
+            r = node.call("/semantic_mapper/set_parameters", SetParameters, req)
+            print(f"  mode {rest.strip()}" if r else "  mapper not running?")
+            continue
         if head in ("classes", "conf"):
             name, typ = ("classes", ParameterType.PARAMETER_STRING) if head == "classes" else ("min_conf", ParameterType.PARAMETER_DOUBLE)
             if head == "conf":

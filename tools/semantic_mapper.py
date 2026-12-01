@@ -217,6 +217,7 @@ class SemanticMapper(Node):
         self.create_subscription(Float32, "/semantic_map/threshold", lambda m: self.set_threshold(m.data), 10)
         self.pub_cloud = self.create_publisher(PointCloud2, "/semantic_map/cloud", 1)
         self.pub_match = self.create_publisher(PointCloud2, "/semantic_map/matches", 1)
+        self.pub_heat = self.create_publisher(PointCloud2, "/semantic_map/heat", 1)
         self.pub_kf = self.create_publisher(PoseArray, "/semantic_map/keyframes", 1)
         self.pub_blocks = self.create_publisher(PointCloud2, "/semantic_map/blocks", 1)
         self.pub_legend = self.create_publisher(String, "/semantic_map/legend", 1)
@@ -409,7 +410,7 @@ class SemanticMapper(Node):
             # empty map (just started or cleared): publish empty clouds so RViz drops the previous run's points
             z3, z = np.zeros((0, 3), np.float32), np.zeros(0, np.float32)
             empty = make_cloud(z3, z, np.zeros((0, 3), np.uint8), self.map_frame, self.get_clock().now().to_msg())
-            self.pub_cloud.publish(empty); self.pub_match.publish(empty)
+            self.pub_cloud.publish(empty); self.pub_match.publish(empty); self.pub_heat.publish(empty)
             self.pub_kf.publish(self.keyframe_msg([]))
             self.pub_blocks.publish(empty)
             return
@@ -425,15 +426,24 @@ class SemanticMapper(Node):
                     self.scores, dropped = self.map.score(self.prompt, self.mode, self.classes or None)
                     self.score_key = key
                     hit = (self.scores >= self.threshold).sum()
-                    self.get_logger().info(f'"{self.prompt}": {hit} / {len(pts)} points >= {self.threshold:.2f} '
-                                           f"(max {self.scores.max():.2f})" + (f"; not competing: {dropped}" if dropped else ""))
+                    lo, med, hi = np.percentile(self.scores, [2, 50, 98]) if len(self.scores) else (0, 0, 0)
+                    self.get_logger().info(f'"{self.prompt}" ({self.mode}): {hit} / {len(pts)} points >= {self.threshold:.2f}; '
+                                           f"score p2 {lo:.3f} | median {med:.3f} | p98 {hi:.3f} | max {self.scores.max():.3f}"
+                                           + (f"; not competing: {dropped}" if dropped else ""))
                 kfs = list(self.map.keyframes)
                 self.dirty = False
             s = self.scores if (self.prompt and self.scores is not None and len(self.scores) == len(pts)) \
                 else np.zeros(len(pts), np.float32)
             m = s >= self.threshold if self.prompt else np.zeros(len(pts), bool)
+            # heatmap: every block coloured by its score, stretched to this prompt's own 2nd-98th percentile
+            # (blue = low, red = high); intensity keeps the raw score
+            if self.prompt and len(s):
+                lo, hi = np.percentile(s, [2, 98])
+                heat = make_cloud(pts, s, turbo((s - lo) / max(hi - lo, 1e-6)), self.map_frame, None)
+            else:
+                heat = make_cloud(pts[:0], s[:0], cols[:0], self.map_frame, None)
             self.msgs = (make_cloud(pts, s, cols, self.map_frame, None), make_cloud(pts[m], s[m], cols[m], self.map_frame, None),
-                         self.keyframe_msg(kfs))
+                         self.keyframe_msg(kfs), heat)
             if blocks is not None:
                 names, label, conf, margin, _ = blocks
                 pal = class_palette(len(names))
@@ -447,7 +457,7 @@ class SemanticMapper(Node):
                     "classes": [{"name": n, "rgb": pal[k].tolist(), "blocks": int(counts[k])} for k, n in enumerate(names)],
                     "min_conf": self.min_conf, "voxel": self.map.voxel}))
         stamp = self.get_clock().now().to_msg()
-        for msg, pub in zip(self.msgs, (self.pub_cloud, self.pub_match, self.pub_kf)):
+        for msg, pub in zip(self.msgs, (self.pub_cloud, self.pub_match, self.pub_kf, self.pub_heat)):
             msg.header.stamp = stamp
             pub.publish(msg)
         if self.blocks_msg is not None:
@@ -507,6 +517,15 @@ class SemanticMapper(Node):
             self.last_kf, self.dirty = None, True
         res.success, res.message = True, "map cleared"
         return res
+
+
+def turbo(t):
+    """Turbo colour map (Google's polynomial fit): t in [0, 1] -> (N, 3) uint8, blue -> green -> red"""
+    t = np.clip(np.asarray(t, np.float64), 0, 1)
+    r = 0.13572138 + t * (4.61539260 + t * (-42.66032258 + t * (132.13108234 + t * (-152.94239396 + t * 59.28637943))))
+    g = 0.09140261 + t * (2.19418839 + t * (4.84296658 + t * (-14.18503333 + t * (4.27729857 + t * 2.82956604))))
+    b = 0.10667330 + t * (12.64194608 + t * (-60.58204836 + t * (110.36276771 + t * (-89.90310912 + t * 27.34824973))))
+    return (np.clip(np.stack([r, g, b], 1), 0, 1) * 255).astype(np.uint8)
 
 
 def parse_classes(text):
