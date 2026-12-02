@@ -185,6 +185,12 @@ class SemanticMapper(Node):
         self.out_dir = P("out_dir", str(Path.home() / "nico_ws" / "scenes" / time.strftime("live_%Y%m%d_%H%M%S")))
         self.add_on_set_parameters_callback(self.on_params)
 
+        self.load_path = P("load", "")                          # a saved map (embedded_map.npz or its folder) to start from
+        self.load_cam_z = P("load_cam_z", 0.08)                # camera above base_link (m), for the stand-in robot pose
+        if self.load_path:
+            lp = Path(self.load_path).expanduser()
+            lp = lp / "embedded_map.npz" if lp.is_dir() else lp
+            self.voxel = float(np.load(lp, allow_pickle=True)["voxel"])   # the saved map decides the block size
         self.get_logger().info(f"loading {self.backbone} ...")
         from car_semantic_map.clip_features import make_extractor
         self.map = OnlineEmbeddingMap(make_extractor(self.backbone), backbone=self.backbone, voxel=self.voxel,
@@ -196,6 +202,11 @@ class SemanticMapper(Node):
                                       transient=parse_classes(self.transient), transient_ttl=int(self.transient_ttl),
                                       occupancy=self.occupancy, l_hit=self.l_hit, l_miss=self.l_miss, l_min=self.l_min,
                                       l_max=self.l_max, l_show=self.l_show, l_drop=self.l_drop)
+        if self.load_path:
+            n = self.map.load(Path(self.load_path).expanduser())
+            self.get_logger().info(f"loaded {n} blocks ({len(self.map.keyframes)} keyframes, voxel {self.voxel}) "
+                                   f"from {self.load_path}: offline mode, prompts / detections / planner work as live")
+            self.publish_standin_pose()
         self.lock = threading.Lock()
         self.jobs = queue.Queue(maxsize=1)                     # newest keyframe only; PE-B runs in a worker
         self.last_kf, self.t_last_kf, self.cam_pose = None, 0.0, None
@@ -517,6 +528,29 @@ class SemanticMapper(Node):
             self.pub_blocks.publish(self.blocks_msg)
         if self.legend_msg is not None:
             self.pub_legend.publish(self.legend_msg)
+
+    def publish_standin_pose(self):
+        """offline (load:=...): a static TF map -> base_link at the last keyframe (camera position, height minus
+        load_cam_z, heading = where the camera looked), so the planner has a robot to plan from. With a live robot
+        (RTAB-Map publishing map -> odom -> base_link) don't use load:=."""
+        if not self.map.keyframes:
+            self.get_logger().warn("saved map has no keyframes: no stand-in robot pose (use the planner's `from x y`)")
+            return
+        from tf2_ros import StaticTransformBroadcaster
+        from geometry_msgs.msg import TransformStamped
+        T = np.asarray(self.map.keyframes[-1], float)
+        fwd = T[:3, 2]                                          # optical z = viewing direction
+        yaw = math.atan2(fwd[1], fwd[0])
+        t = TransformStamped()
+        t.header.stamp = self.get_clock().now().to_msg()
+        t.header.frame_id, t.child_frame_id = self.map_frame, "base_link"
+        t.transform.translation.x, t.transform.translation.y = float(T[0, 3]), float(T[1, 3])
+        t.transform.translation.z = float(T[2, 3] - self.load_cam_z)
+        t.transform.rotation.z, t.transform.rotation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        self._static_tf = StaticTransformBroadcaster(self)
+        self._static_tf.sendTransform(t)
+        self.get_logger().info(f"stand-in robot at ({T[0, 3]:.2f}, {T[1, 3]:.2f}), heading {math.degrees(yaw):.0f} deg "
+                               "(planner: `from x y` to plan from elsewhere)")
 
     def detection_markers(self, dets):
         """a see-through box + a label "#1 chair 0.82" per detection (deletes the previous ones first)"""

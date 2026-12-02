@@ -500,5 +500,44 @@ class OnlineEmbeddingMap:
                             count=self.count[:self.n][self.visible].copy(), colors=self.colors, backbone=self.backbone,
                             variant="plain", voxel=self.voxel, keyframes=np.array(self.keyframes),
                             weight=self.weight, max_weight=self.max_weight, ijk=self.ijk[:self.n][self.visible].copy(),
-                            occupancy=self.occ[:self.n][self.visible].copy(), **extra)
+                            occupancy=self.occ[:self.n][self.visible].copy(),
+                            wsum=self.wsum[:self.n][self.visible].copy(), **extra)
         return out / "embedded_map.npz"
+
+    def load(self, path):
+        """Load a saved map (embedded_map.npz from save(), or the folder holding it) into this map, replacing
+        what's there, so it can be queried / planned on / keep growing as if it had been built live.
+        Needs a voxel size that matches the file. Returns the number of blocks loaded."""
+        f = Path(path)
+        if f.is_dir():
+            f = f / "embedded_map.npz"
+        z = np.load(f, allow_pickle=True)
+        if abs(float(z["voxel"]) - self.voxel) > 1e-6:
+            raise ValueError(f"saved voxel {float(z['voxel'])} != map voxel {self.voxel}: start with voxel:={float(z['voxel'])}")
+        feat = z["feat"].astype(np.float32)
+        n, C = feat.shape
+        w = z["wsum"].astype(np.float64) if "wsum" in z.files else z["count"].astype(np.float64)
+        w = np.maximum(w, 1e-6)
+        self.n = 0
+        self.fsum = None
+        self._grow(n, C)
+        self.n = n
+        self.fsum[:n] = feat * w[:, None]
+        self.wsum[:n] = w
+        self.psum[:n] = z["points"].astype(np.float64) * w[:, None]
+        self.csum[:n] = z["colors"].astype(np.float64) * w[:, None]
+        self.count[:n] = z["count"]
+        self.ijk[:n] = z["ijk"] if "ijk" in z.files else np.floor(z["points"] / self.voxel).astype(np.int32)
+        self.hits[:n] = np.maximum(z["count"], 1)
+        self.miss[:n] = 0
+        self.last_hit[:n] = 0
+        self.dyn[:n] = 0
+        # occupancy: only shown blocks get saved, so every loaded block starts at least just above "shown"
+        # (a map saved with the filter off has 0 everywhere)
+        occ = z["occupancy"].astype(np.float32) if "occupancy" in z.files else np.zeros(n, np.float32)
+        self.occ[:n] = np.maximum(occ, self.l_show + 0.1)
+        self.index = dict(zip(self._key(self.ijk[:n]).tolist(), range(n)))
+        self.keyframes = [np.asarray(k, float) for k in z["keyframes"]] if "keyframes" in z.files else []
+        self._class_cache.clear()
+        self._block_cache.clear()
+        return n

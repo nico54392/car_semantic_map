@@ -10,6 +10,7 @@ the robot (no /cmd_vel, no Nav2 goals). The path, goal and the grid it planned o
 At the prompt:
     chair                 plan to the nearest chair (sets the mapper's prompt too)
     next / prev           go for the next / previous detection in the mapper's ranking (default: #1)
+    from 2.0 1.5          plan from this map point instead of the robot (testing); `from robot` = back
     pick nearest          instead of the ranking: nearest (by path length) | biggest | farthest | rank
     standoff 1.2          stop this far (m) from objects (things you can walk on: the goal is ON them)
     unknown on            allow planning through space the camera hasn't seen yet (off by default;
@@ -326,6 +327,7 @@ def main():
                            inflate=float(P("inflate", 0.35)), soft=float(P("soft", 0.30)))
             self.pick, self.allow_unknown = P("pick", "rank"), bool(P("unknown", False))
             self.rank_from = 0                                 # `next` / `prev` step through the ranking
+            self.start_xy = None                               # `from x y`: plan from here instead of the robot
             self.replan_period = float(P("replan_period", 2.0))
             self.all = self.match = None
             self.info, self.prompt, self.want_plan, self.last_msg = None, "", False, ""
@@ -385,11 +387,15 @@ def main():
         def run(self):
             if not self.prompt or self.all is None or self.match is None:
                 return
-            r, frame = self.robot()
-            if r is None:
-                self.say(f"no pose: TF {self.map_frame} -> {self.base_frame} missing (is RTAB-Map tracking?)")
-                return
             A = cloud_xyz(self.all)
+            r, frame = self.robot()
+            if self.start_xy is not None:
+                z = r[2] if r is not None else (float(np.percentile(A[:, 2], 5)) + self.kw["base_height"] if len(A) else 0.0)
+                r = np.array([self.start_xy[0], self.start_xy[1], z])
+            if r is None:
+                self.say(f"no pose: TF {self.map_frame} -> {self.base_frame} missing (is RTAB-Map tracking? offline: "
+                         "start the mapper with load:=..., or type `from x y`)")
+                return
             M, rank = cloud_xyz(self.match, with_intensity=True)
             # the mapper's matches = its ranked detections; intensity = rank (1 = best)
             ranks = sorted({int(x) for x in np.round(rank) if x >= 1})
@@ -469,6 +475,15 @@ def main():
             node.clear(); print("  cleared"); continue
         if line == "replan":
             node.want_plan = True; continue
+        if head == "from":
+            if rest.strip() == "robot":
+                node.start_xy = None; node.want_plan = True; print("  planning from the robot"); continue
+            try:
+                x, y = map(float, rest.split())
+                node.start_xy = (x, y); node.want_plan = True; print(f"  planning from ({x}, {y})")
+            except ValueError:
+                print("  from <x> <y> (map metres) | from robot")
+            continue
         if line in ("next", "prev"):
             node.rank_from = max(0, node.rank_from + (1 if line == "next" else -1)); node.pick = "rank"
             node.want_plan = True; print(f"  going for detection #{node.rank_from + 1}"); continue

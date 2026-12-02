@@ -99,3 +99,13 @@ planner goes for #1 (`next` / `prev` step through the ranking). Console: `t 0.4`
 `set det_block 0.25`, `set det_rank_T 50`.
 Synthetic check: "chair" → 2 detections (3 stray single blocks dropped, the clear chair #1), "desk" → 1 (doesn't
 take the weaker chair), "fire extinguisher" (not there) → none.
+
+## Offline testing: save a map, then prompt and plan without the robot
+1. During a live run: console `save` → `<out_dir>/embedded_map.npz` (the path is printed; default `~/nico_ws/scenes/live_<time>/`)
+2. Later, no robot or camera needed (same conda terminal as the mapper):
+   `python tools/semantic_mapper.py --ros-args -p load:=$HOME/nico_ws/scenes/live_<time> -p classes:="floor, wall, door, desk, chair, person, robot, cabinet, box, cable, ceiling"`
+   The block size comes from the file. Everything is published as live (clouds, heatmap, detections, boxes), plus a
+   stand-in robot (static TF map → base_link at the last keyframe, `load_cam_z` 0.08 below the camera)
+3. RViz, `prompt_console.py` and `prompt_plan.py` as usual. Planner: `from 2.0 1.5` plans from any map point,
+   `from robot` goes back to the stand-in
+The saved map keeps fusing if a camera is connected again (`load` + live = continue a map).
