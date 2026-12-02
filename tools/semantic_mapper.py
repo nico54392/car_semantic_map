@@ -209,6 +209,12 @@ class SemanticMapper(Node):
                                       transient=parse_classes(self.transient), transient_ttl=int(self.transient_ttl),
                                       occupancy=self.occupancy, l_hit=self.l_hit, l_miss=self.l_miss, l_min=self.l_min,
                                       l_max=self.l_max, l_show=self.l_show, l_drop=self.l_drop)
+        dev = str(getattr(self.map.ex, "device", "?"))
+        if dev.startswith("cuda"):
+            import torch as _t
+            self.get_logger().info(f"{self.backbone} on the GPU ({_t.cuda.get_device_name(0)})")
+        else:
+            self.get_logger().warn(f"{self.backbone} on the CPU ({dev}): torch can't see CUDA, embeddings will be slow")
         if self.load_path:
             n = self.map.load(Path(self.load_path).expanduser())
             self.get_logger().info(f"loaded {n} blocks ({len(self.map.keyframes)} keyframes, voxel {self.voxel}) "
