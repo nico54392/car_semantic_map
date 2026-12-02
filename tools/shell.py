@@ -415,8 +415,11 @@ def main():
             print("  " + json.dumps(node.status) if node.status else "  no status from the mapper"); continue
         node.ask(line)
         print(f'  looking for "{line}" ...')
-    node.destroy_node()
-    rclpy.shutdown()
+    try:
+        node.destroy_node()
+        rclpy.shutdown()
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

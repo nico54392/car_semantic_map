@@ -256,9 +256,12 @@ class SemanticMapper(Node):
         threading.Thread(target=self.worker, daemon=True).start()
         self.get_logger().info(f"waiting for {self.rgb_topic} + {self.depth_topic} + {self.info_topic}, "
                                f"pose from {'TF (' + self.map_frame + ' <- camera frame)' if self.pose_source == 'tf' else self.pose_topic}")
+        self.ready = True                                      # from here on, parameter changes act (startup reads them above)
 
     # ---- parameters / prompt
     def on_params(self, params):
+        if not getattr(self, "ready", False):                  # declaring a parameter at startup also lands here
+            return SetParametersResult(successful=True)
         for p in params:
             if p.name == "prompt":
                 self.set_prompt(p.value, from_param=True)

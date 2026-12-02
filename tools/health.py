@@ -76,7 +76,10 @@ class Health(Node):
             if odom < 1:
                 warn.append("no odometry (robot_up: odom / send)")
         age = self.pose_age()
-        rtab_up = "rtabmap" in self.get_node_names()
+        try:
+            rtab_up = "rtabmap" in self.get_node_names()
+        except Exception:                                      # the graph can hiccup while nodes come and go
+            rtab_up = True
         if not offline and not rtab_up:
             warn.append("RTAB-Map is NOT running (it crashed: look for [rtabmap-...] errors above; restart the launch)")
         if age is None:
