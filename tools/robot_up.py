@@ -12,7 +12,8 @@ Starts three processes (they have to be separate: the odometry is on the robot's
 and keeps them alive:
     - any process that exits is started again (2 s later)
     - the camera is restarted when it reports a disconnect / no device, or when no frames reach zip_send for
-      --stale seconds (USB 2 dropouts on the Go2 port)
+      --stale seconds (USB 2 dropouts on the Go2 port); a restarted camera gets 15 s to come up, and attempts back
+      off (5, 10, 20, 30 s) so a camera that is re-enumerating isn't hammered. No hardware reset unless --reset
     - USB autosuspend is switched off first (Jetson + RealSense dropouts); needs sudo, asks once if it must
 One status line every few seconds:  camera 6.0 Hz | odom 49 Hz | 0.31 MB/s | camera restarts 0
 Ctrl-C stops everything.
@@ -31,6 +32,7 @@ import time
 from pathlib import Path
 
 HOME = Path.home()
+GRACE = 15.0             # s a (re)started camera gets before "no frames" counts
 ETH0_XML = HOME / "cyclonedds_eth0.xml"
 WLAN_XML = HOME / "cyclonedds_ws" / "cyclonedds.xml"
 NOISE = ("deprecated element", "re-enable the stream", "power_line_frequency", "JSON file is not provided",
@@ -98,6 +100,8 @@ def main():
     ap.add_argument("--depth", default="640x480x6")
     ap.add_argument("--stale", type=float, default=6.0, help="restart the camera after this many s without frames")
     ap.add_argument("--dir", default=str(Path(__file__).resolve().parent), help="where zip_send.py / odom_udp.py are")
+    ap.add_argument("--reset", action="store_true",
+                    help="hardware-reset the camera on every start (off: on a shaky USB 2 port a reset can make it vanish)")
     ap.add_argument("--param", action="append", default=[],
                     help="extra camera parameter, repeatable, e.g. --param depth_module.emitter_enabled:=0")
     ap.add_argument("--verbose", action="store_true")
@@ -116,7 +120,7 @@ def main():
     eth0 = dict(base, CYCLONEDDS_URI="file://%s" % ETH0_XML)
 
     st = {"cam_hz": 0.0, "odom_hz": 0.0, "mbs": 0.0, "last_frames": time.time(), "cam_restarts": 0,
-          "restart_cam": False, "last_status": ""}
+          "restart_cam": False, "last_status": "", "fails": 0, "next_try": 0.0}
     lock = threading.Lock()
     stop = threading.Event()
     send_re = re.compile(r"([\d.]+) msg/s, ([\d.]+) MB/s(?:, odom (\d+) Hz)?")
@@ -131,6 +135,7 @@ def main():
                 st["odom_hz"] = float(m.group(3) or 0)
                 if st["cam_hz"] > 0:
                     st["last_frames"] = time.time()
+                    st["fails"] = 0                      # frames flow again: next problem starts the backoff over
                 return
             if name == "send" and "no camera images" in line:
                 st["cam_hz"] = 0.0
@@ -151,7 +156,7 @@ def main():
                "-p", "align_depth.enable:=true", "-p", "pointcloud.enable:=false",
                "-p", "enable_gyro:=false", "-p", "enable_accel:=false",
                "-p", "enable_infra1:=false", "-p", "enable_infra2:=false",
-               "-p", "publish_tf:=false", "-p", "initial_reset:=true"]
+               "-p", "publish_tf:=false", "-p", "initial_reset:=" + ("true" if a.reset else "false")]
     for extra in a.param:
         cam_cmd += ["-p", extra]
     kids = {
@@ -166,7 +171,7 @@ def main():
         kids[k].start()
         time.sleep(1.0)
     say("running: camera, odom (eth0), send (wlan0). Ctrl-C stops all")
-    st["last_frames"] = time.time() + 10                 # give the camera time to come up
+    st["last_frames"] = time.time() + GRACE              # give the camera time to come up
     last_print = 0.0
     while not stop.is_set():
         time.sleep(0.5)
@@ -182,15 +187,20 @@ def main():
                 c.start()
                 if k == "camera":
                     with lock:
-                        st["last_frames"] = time.time() + 10
-        if (want_cam or stale) and not stop.is_set():
-            say("[camera] %s: restarting the camera" % ("dropped out" if want_cam else "no frames for %.0f s" % a.stale))
+                        st["last_frames"] = time.time() + GRACE
+        if (want_cam or stale) and not stop.is_set() and now >= st["next_try"]:
+            with lock:
+                st["fails"] += 1
+                wait = min(30.0, 5.0 * 2 ** (st["fails"] - 1))     # 5, 10, 20, 30, 30 ... s between attempts
+                st["next_try"] = now + GRACE + wait
+            say("[camera] %s: restarting the camera (attempt %d; next try in %.0f s if it stays down)"
+                % ("dropped out" if want_cam else "no frames for %.0f s" % a.stale, st["fails"], GRACE + wait))
             kids["camera"].stop()
-            time.sleep(2.0)
+            time.sleep(3.0)
             kids["camera"].start()
             with lock:
                 st["cam_restarts"] += 1
-                st["last_frames"] = time.time() + 10
+                st["last_frames"] = time.time() + GRACE
         if now - last_print >= 4.0:
             last_print = now
             with lock:
