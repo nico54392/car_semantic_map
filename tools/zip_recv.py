@@ -53,6 +53,7 @@ class Recv(Node):
         self.create_subscription(CompressedImage, "/zip/depth", self.on_depth, inq)
         self.create_subscription(Odometry, "/zip/odom", self.on_odom, qos_profile_sensor_data)
         self.n = [0, 0, 0]
+        self.color_shape, self.n_bad_depth = None, 0   # depth must match the colour image (aligned), else dropped
         self.create_timer(5.0, self.report)
         self.get_logger().info("decompressing /zip/color, /zip/depth -> /cam/color/image_raw, /cam/depth/image_raw, "
                                f"/cam/color/camera_info; /zip/odom -> /cam/odom + TF; clocks: {self.restamp}")
@@ -100,6 +101,7 @@ class Recv(Node):
     def on_color(self, msg):
         img = cv2.imdecode(np.frombuffer(msg.data, np.uint8), cv2.IMREAD_COLOR)
         if img is not None:
+            self.color_shape = img.shape[:2]
             h = self.header(msg.header)
             self.publish(self.pc, h, img, "bgr8", 3)
             if self.info is not None:
@@ -111,6 +113,15 @@ class Recv(Node):
     def on_depth(self, msg):
         d = cv2.imdecode(np.frombuffer(msg.data, np.uint8), cv2.IMREAD_UNCHANGED)
         if d is not None and d.dtype == np.uint16:
+            # Right after a camera (re)start the RealSense node can send UNALIGNED depth (depth resolution, not the
+            # colour's). RTAB-Map dies on a size mismatch and the mapper would project it wrong: drop those frames.
+            if self.color_shape is None or d.shape[:2] != self.color_shape:
+                self.n_bad_depth += 1
+                if self.n_bad_depth in (1, 10) or self.n_bad_depth % 100 == 0:
+                    self.get_logger().warn(f"dropped depth {d.shape[1]}x{d.shape[0]} that doesn't match the colour image "
+                                           f"{'(none yet)' if self.color_shape is None else f'{self.color_shape[1]}x{self.color_shape[0]}'}"
+                                           f" ({self.n_bad_depth} so far; normal for a moment after a camera restart)")
+                return
             self.publish(self.pd, self.header(msg.header), d, "16UC1", 2)
             self.n[1] += 1
 
