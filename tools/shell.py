@@ -12,6 +12,7 @@ robot.
   pick nearest          instead of the ranking: nearest (by path) | biggest | farthest | rank
   standoff 1.2          stop this far from objects (m)        unknown on|off   allow unseen space
   look 1.0              before unseen floor: stop this far from it and look first (0 = cross blind)
+  grid                  what the planner sees around the robot (floor height, obstacle counts)
   plan inflate 0.25     planner setting (inflate, soft, step, clearance, floor_tol, cell...); `plan` lists them
   from 2.0 1.5          plan from this map point (testing)    from robot       back to the robot
   t 0.4                 detection gate (a cluster's own probability)
@@ -57,6 +58,7 @@ HELP = """  chair                 look for it: ranked detections; then pick one 
   pick nearest          instead of the ranking: nearest (by path) | biggest | farthest | rank
   standoff 1.2          stop this far from objects (m)        unknown on|off   allow unseen space
   look 1.0              before unseen floor: stop this far from it and look first (0 = cross blind)
+  grid                  what the planner sees around the robot (floor height, obstacle counts)
   plan inflate 0.25     planner setting (inflate, soft, step, clearance, floor_tol, cell...); `plan` lists them
   from 2.0 1.5          plan from this map point (testing)    from robot       back to the robot
   t 0.4                 detection gate (a cluster's own probability)
@@ -189,6 +191,7 @@ class Shell(Node):
             self.rank_from, self.chosen = k, tuple(np.round(cen[k], 2))
         res = plan(A, M, r, pick=self.pick, allow_unknown=self.allow_unknown, groups=groups,
                    rank_from=self.rank_from, **self.kw)
+        self.last_diag = res.get("diag", "")
         self.publish(res)
         self.say(("path: " if res["ok"] else "no path: ") + res["msg"])
 
@@ -340,6 +343,8 @@ def main():
             except ValueError:
                 print("  standoff <metres>")
             continue
+        if line == "grid":
+            print("  " + (getattr(node, "last_diag", "") or "no plan yet (pick a detection first)")); continue
         if head == "plan":
             k, _, v = rest.partition(" ")
             if k in node.kw and k not in ("min_blocks",):

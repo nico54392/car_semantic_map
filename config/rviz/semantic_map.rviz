@@ -197,7 +197,7 @@ Visualization Manager:
         Durability Policy: Transient Local
         Reliability Policy: Reliable
         History Policy: Keep Last
-      Color Scheme: costmap
+      Color Scheme: map
       Alpha: 0.6
   Enabled: true
   Global Options:

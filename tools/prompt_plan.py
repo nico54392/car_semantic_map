@@ -83,7 +83,7 @@ def floor_height(points, z_guess, band=0.2, bin_=0.02):
 class Grid:
     def __init__(self, points, robot_xy, floor_z, cell=0.1, step=0.12, clearance=0.55, floor_tol=0.08,
                  inflate=0.35, soft=0.3, footprint=0.4, margin=2.0):
-        self.cell, self.floor_z = cell, floor_z
+        self.cell, self.floor_z, self.step, self.clearance = cell, floor_z, step, clearance
         xy = points[:, :2] if len(points) else np.zeros((0, 2))
         lo = np.minimum(xy.min(0) if len(xy) else robot_xy, robot_xy) - margin
         hi = np.maximum(xy.max(0) if len(xy) else robot_xy, robot_xy) + margin
@@ -192,6 +192,36 @@ def blobs(points, cell, min_blocks=5):
     return out
 
 
+def grid_report(points, g, rxy, rz, fz, base_height, r=1.5):
+    """what the planner thinks is around the robot: cell counts + block heights above the floor within r m"""
+    n = g.W * g.H
+    cnt = {k: int((g.state == v).sum()) for k, v in (("free", FREE), ("unknown", UNKNOWN), ("obstacle", OBST))}
+    lines = [f"floor z {fz:.2f} (robot z {rz:.2f} - base_height {base_height:.2f} = {rz - base_height:.2f}, "
+             f"then snapped to the densest layer)",
+             f"grid {g.W}x{g.H} cells: free {cnt['free']}, obstacle {cnt['obstacle']}, unknown {cnt['unknown']}; "
+             f"no-go after inflating {int(g.lethal.sum())} ({100 * g.lethal.sum() / n:.0f}%)"]
+    if len(points):
+        near = np.linalg.norm(points[:, :2] - rxy, axis=1) <= r
+        h = points[near, 2] - fz
+        edges = [-9, -0.3, -0.08, 0.08, g_step(g), 0.3, g_clear(g), 9]
+        names = ["below -0.30", "-0.30..-0.08", "floor +-0.08", f"0.08..{g_step(g):.2f}", f"{g_step(g):.2f}..0.30",
+                 f"0.30..{g_clear(g):.2f}", f"above {g_clear(g):.2f}"]
+        hist = np.histogram(h, bins=edges)[0]
+        lines.append(f"blocks within {r} m of the robot, by height above that floor: "
+                     + ", ".join(f"{a} {b}" for a, b in zip(names, hist)))
+        lines.append(f"  (heights {g_step(g):.2f}..{g_clear(g):.2f} count as obstacles; lots below -0.08 or a "
+                     "missing floor band = the floor height is wrong)")
+    return "\n  ".join(lines)
+
+
+def g_step(g):
+    return getattr(g, "step", 0.12)
+
+
+def g_clear(g):
+    return getattr(g, "clearance", 0.55)
+
+
 def g_inflate(kw):
     return float(kw.get("inflate", 0.35))
 
@@ -207,7 +237,8 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
     rxy = np.asarray(robot_xyz[:2], float)
     fz = floor_height(all_points, robot_xyz[2] - base_height) if len(all_points) else robot_xyz[2] - base_height
     g = Grid(all_points, rxy, fz, cell=cell, **grid_kw)
-    out = {"ok": False, "grid": g, "floor_z": fz, "path": None, "goal": None, "blob": None}
+    out = {"ok": False, "grid": g, "floor_z": fz, "path": None, "goal": None, "blob": None,
+           "diag": grid_report(all_points, g, rxy, robot_xyz[2], fz, base_height)}
     if groups is None:
         groups = blobs(target_points, cell, min_blocks)
         if pick == "rank":
