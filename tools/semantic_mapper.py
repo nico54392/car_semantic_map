@@ -262,27 +262,33 @@ class SemanticMapper(Node):
         self.get_logger().info(f"waiting for {self.rgb_topic} + {self.depth_topic} + {self.info_topic}, "
                                f"pose from {'TF (' + self.map_frame + ' <- camera frame)' if self.pose_source == 'tf' else self.pose_topic}")
         self.localized, self.n_wait_loc = not self.wait_localized, 0
-        if self.wait_localized:                                # resume: RTAB-Map in localization mode on the old database
-            from geometry_msgs.msg import PoseWithCovarianceStamped
-            from std_srvs.srv import Empty
-            self.create_subscription(PoseWithCovarianceStamped, P("localize_topic", "/rtabmap/localization_pose"),
-                                     lambda m: self.set_localized("RTAB-Map recognised the place"), 10)
-            self.mapping_client = self.create_client(Empty, P("mapping_service", "/rtabmap/set_mode_mapping"))
-            self.get_logger().info("resume: adding nothing until RTAB-Map relocalizes in the old map. Point the camera "
-                                   "at somewhere it mapped before (shell: `localized` to start anyway)")
+        if self.wait_localized:                                # resume: RTAB-Map MAPPING on a copy of the old database
+            self.old_max_id = int(P("old_max_id", 0))          # last node of the old run (the launch reads it)
+            try:
+                from rtabmap_msgs.msg import Info
+                self.create_subscription(Info, P("info_topic", "/rtabmap/info"), self.on_rtab_info, 10)
+            except Exception as e:
+                self.get_logger().error(f"can't read /rtabmap/info ({e}): use `localized` in the shell once the live "
+                                        "cloud lines up with the old map")
+            self.get_logger().info(f"resume: adding nothing until RTAB-Map recognises a place from the old run (loop "
+                                   f"closure to a node <= {self.old_max_id}). Point the camera at somewhere it mapped "
+                                   "before (shell: `localized` to start anyway)")
         self.ready = True                                      # from here on, parameter changes act (startup reads them above)
 
+    def on_rtab_info(self, m):
+        """a loop closure / proximity link from the new session to a node of the old run = the sessions are merged,
+        so RTAB-Map's map frame is the old map's frame from now on"""
+        for k in (m.loop_closure_id, m.proximity_detection_id):
+            if 0 < k <= self.old_max_id:
+                self.set_localized(f"RTAB-Map linked to node {k} of the old run")
+                return
+
     def set_localized(self, why):
-        """resume: RTAB-Map knows where it is in the old map -> switch it to mapping (extend) and start adding views"""
+        """resume: the new data now lines up with the old map -> start adding views"""
         if self.localized:
             return
         self.localized = True
         self.get_logger().info(f"relocalized ({why}): extending the old map from here")
-        try:
-            from std_srvs.srv import Empty
-            self.mapping_client.call_async(Empty.Request())
-        except Exception as e:
-            self.get_logger().warn(f"couldn't switch RTAB-Map to mapping ({e}): it keeps localizing only")
 
     # ---- parameters / prompt
     def on_params(self, params):

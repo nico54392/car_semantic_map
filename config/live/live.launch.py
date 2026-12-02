@@ -21,8 +21,9 @@
 # Every live run is a folder ~/nico_ws/scenes/live_<time>/: RTAB-Map's database (rtabmap.db, written when you Ctrl-C)
 # + the block map (embedded_map.npz, shell `save`) + keyframes/.
 # Resume (resume:=<such a folder>): a new run folder starts from a COPY of that rtabmap.db (the old folder is never
-# touched); RTAB-Map runs in localization mode on it, the mapper loads the old block map and adds nothing until
-# RTAB-Map recognises the place (/rtabmap/localization_pose), then switches RTAB-Map to mapping and extends both.
+# touched); RTAB-Map MAPS on it (a new session in the same database, adding places from the start) and merges into the
+# old map's frame by itself when it recognises a place from the old run. The mapper loads the old block map and adds
+# nothing until that happens (/rtabmap/info: a loop closure to a node of the old run), then both keep growing.
 #
 # The mapper needs torch + open_clip: `python` = that interpreter (default: conda env nico_clip). Its lib/ goes first on
 # LD_LIBRARY_PATH (else it loads the system OpenSSL and fails), HF_HUB_OFFLINE=1 (weights already cached).
@@ -66,7 +67,7 @@ def setup(ctx):
     from launch.actions import LogInfo
     offline = bool(arg("load", ctx))
     resume = os.path.expanduser(arg("resume", ctx)) if arg("resume", ctx) else ""
-    out = []
+    out, old_max_id = [], 0
     run = Path.home() / "nico_ws" / "scenes" / time.strftime("live_%Y%m%d_%H%M%S")
     db = run / "rtabmap.db"
     if resume:
@@ -80,7 +81,12 @@ def setup(ctx):
         run.mkdir(parents=True, exist_ok=True)
         if resume:
             shutil.copy2(Path(resume) / "rtabmap.db", db)
-            out.append(LogInfo(msg=f"resume: {resume} -> new run {run} (RTAB-Map relocalizes on a copy of its database)"))
+            import sqlite3
+            con = sqlite3.connect(str(db))
+            old_max_id = int(con.execute("SELECT MAX(id) FROM Node").fetchone()[0] or 0)
+            con.close()
+            out.append(LogInfo(msg=f"resume: {resume} -> new run {run} (RTAB-Map maps on a copy of its database; "
+                                   f"old run = nodes 1..{old_max_id})"))
     if not offline:
         out.append(sys_py("zip_recv.py", "zip_recv", respawn=True))
         out.append(Node(package="tf2_ros", executable="static_transform_publisher", name="camera_mount_tf",
@@ -93,7 +99,7 @@ def setup(ctx):
                                    "--qx", "-0.5", "--qy", "0.5", "--qz", "-0.5", "--qw", "0.5",
                                    "--frame-id", "camera_link", "--child-frame-id", "camera_color_optical_frame"]))
         rt = {"rtabmap_args": "" if resume else "--delete_db_on_start", "database_path": str(db),
-              "localization": "true" if resume else "false", "rgb_topic": "/cam/color/image_raw",
+              "localization": "false", "rgb_topic": "/cam/color/image_raw",
               "depth_topic": "/cam/depth/image_raw", "camera_info_topic": "/cam/color/camera_info",
               "frame_id": "base_link", "visual_odometry": "false", "odom_topic": "/cam/odom",
               "approx_sync": "true", "rgbd_sync": "true", "qos": "2", "topic_queue_size": "50",
@@ -113,7 +119,8 @@ def setup(ctx):
     else:
         cmd += ["-p", f"out_dir:={run}"]
         if resume:
-            cmd += ["-p", f"load:={resume}", "-p", "standin:=false", "-p", "wait_localized:=true"]
+            cmd += ["-p", f"load:={resume}", "-p", "standin:=false", "-p", "wait_localized:=true",
+                    "-p", f"old_max_id:={old_max_id}"]
     out.append(ExecuteProcess(cmd=cmd, env=env, output="screen", name="semantic_mapper",
                               respawn=not offline, respawn_delay=3.0))
     out.append(sys_py("health.py", "health"))
