@@ -168,7 +168,7 @@ Visualization Manager:
       Line Width: 0.06
     - Class: rviz_default_plugins/Pose
       Name: "plan: goal"
-      Enabled: true
+      Enabled: false
       Topic:
         Value: /semantic_plan/goal
         Depth: 1
@@ -180,11 +180,11 @@ Visualization Manager:
       Shaft Length: 0.5
       Head Length: 0.2
     - Class: rviz_default_plugins/Marker
-      Name: "plan: target"
+      Name: "plan: target + goal"
       Enabled: true
       Topic:
         Value: /semantic_plan/target
-        Depth: 1
+        Depth: 5
         Durability Policy: Transient Local
         Reliability Policy: Reliable
         History Policy: Keep Last

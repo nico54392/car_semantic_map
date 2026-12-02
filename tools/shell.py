@@ -98,7 +98,9 @@ class Shell(Node):
         self.pub_path = self.create_publisher(PathMsg, "/semantic_plan/path", LATCHED)
         self.pub_goal = self.create_publisher(PoseStamped, "/semantic_plan/goal", LATCHED)
         self.pub_grid = self.create_publisher(OccupancyGrid, "/semantic_plan/grid", LATCHED)
-        self.pub_mark = self.create_publisher(Marker, "/semantic_plan/target", LATCHED)
+        self.pub_mark = self.create_publisher(Marker, "/semantic_plan/target", QoSProfile(  # target + goal arrow
+            depth=5, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST))
         self.create_timer(1.0, self.tick)
 
     # ---- inputs
@@ -227,12 +229,19 @@ class Shell(Node):
         mk.scale.x = mk.scale.y = mk.scale.z = 0.25
         mk.color.r, mk.color.g, mk.color.b, mk.color.a = 1.0, 0.2, 0.8, 0.9
         self.pub_mark.publish(mk)
+        ar = Marker(); ar.header = path.header; ar.ns, ar.id = "goal", 0          # goal arrow (deletable, unlike a Pose)
+        ar.type, ar.action = Marker.ARROW, Marker.ADD
+        ar.pose = goal.pose
+        ar.scale.x, ar.scale.y, ar.scale.z = 0.5, 0.08, 0.08
+        ar.color.r, ar.color.g, ar.color.b, ar.color.a = 1.0, 0.2, 0.8, 1.0
+        self.pub_mark.publish(ar)
 
     def clear_path(self):
         p = PathMsg(); p.header.frame_id = self.map_frame
         self.pub_path.publish(p)
-        mk = Marker(); mk.header.frame_id = self.map_frame; mk.ns, mk.id, mk.action = "target", 0, Marker.DELETE
-        self.pub_mark.publish(mk)
+        for ns in ("target", "goal"):
+            mk = Marker(); mk.header.frame_id = self.map_frame; mk.ns, mk.id, mk.action = ns, 0, Marker.DELETE
+            self.pub_mark.publish(mk)
 
     # ---- talking to the mapper
     def call(self, srv, typ, req, timeout=30.0):

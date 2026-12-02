@@ -192,6 +192,10 @@ def blobs(points, cell, min_blocks=5):
     return out
 
 
+def g_inflate(kw):
+    return float(kw.get("inflate", 0.35))
+
+
 def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, standoff=1.0, pick="rank",
          allow_unknown=False, min_blocks=5, walk_tol=0.10, groups=None, rank_from=0, look=1.0, **grid_kw):
     """-> dict(ok, msg, path (N,2), goal (x, y, yaw), floor_z, grid, blob (points), rank, info)
@@ -212,13 +216,22 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
         out["msg"] = f"no matches big enough ({len(target_points)} matching blocks, need blobs of {min_blocks}+)"
         return out
     start = g.to_cell(rxy[None])[0]
+    yy, xx = np.mgrid[0:g.H, 0:g.W]
+    near_robot = (xx - start[0]) ** 2 + (yy - start[1]) ** 2 <= ((0.4 + g_inflate(grid_kw)) / cell) ** 2
+    escape = near_robot & g.lethal & ~g.obst                 # the robot is already standing here: let it get out
+    if pick == "rank":                                       # the ranking: only the one asked for (#1, or `next`)
+        want = [min(rank_from, len(groups) - 1)]
+    else:
+        want = list(range(len(groups)))
     tries = [allow_unknown] if allow_unknown else [False, True]
     for unk in tries:
         cost = g.cost_grid(unk)
+        cost[escape] = np.maximum(cost[escape], 10.0)
         cost[start[1], start[0]] = 1.0                       # where the robot stands is always allowed
         dist, parent = g.dijkstra(tuple(start), cost)
-        cands, cands_rank = [], []
-        for b in groups:
+        cands = []
+        for r_ in want:
+            b = groups[r_]
             P = target_points[b]
             walk = np.median(np.abs(P[:, 2] - fz)) <= walk_tol
             cen = P[:, :2].mean(0)
@@ -229,10 +242,9 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
             else:                                            # a ring `standoff` m around it
                 lo, hi = g.to_cell(P[:, :2].min(0) - standoff - 0.3), g.to_cell(P[:, :2].max(0) + standoff + 0.3) + 1
                 lo = np.maximum(lo, 0); hi = np.minimum(hi, [g.W, g.H])
-                yy, xx = np.mgrid[lo[1]:hi[1], lo[0]:hi[0]]
-                ij = np.stack([xx.ravel(), yy.ravel()], 1)
+                gy_, gx_ = np.mgrid[lo[1]:hi[1], lo[0]:hi[0]]
+                ij = np.stack([gx_.ravel(), gy_.ravel()], 1)
                 if len(ij) == 0:
-                    cands_rank.append(1)
                     continue
                 c = g.to_xy(ij)
                 S = P[:, :2][np.random.default_rng(0).choice(len(P), min(len(P), 400), replace=False)]
@@ -244,24 +256,34 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
             if ok.any():
                 k = int(np.argmin(np.where(ok, d, np.inf)))
                 cands.append(dict(blob=b, walk=walk, cen=cen, goal=tuple(ij[k]), cost=float(d[k]), size=len(b),
-                                  rank=len(cands_rank)))
-            cands_rank.append(1)
+                                  rank=r_))
         if cands:
             break
+    closest = ""
+    n_free = int(np.isfinite(dist).sum())
+    boxed = (f". The robot looks boxed in: only {n_free} free cell(s) around it. Check 'plan: grid' in RViz; "
+             f"if the floor is red there, the floor height is off (floor z {fz:.2f}, robot z "
+             f"{robot_xyz[2]:.2f}, base_height {base_height:.2f})") if n_free < 30 else ""
+    if not cands and pick == "rank":                         # can't get to a proper spot: get as close as it can
+        r_ = want[0]
+        b = groups[r_]
+        P = target_points[b]
+        reach = np.argwhere(np.isfinite(dist))[:, ::-1]      # (i, j)
+        if len(reach) > 1:
+            S = P[:, :2][np.random.default_rng(0).choice(len(P), min(len(P), 400), replace=False)]
+            dm = np.array([np.min(np.linalg.norm(S - q, axis=1)) for q in g.to_xy(reach)])
+            k = int(np.argmin(dm + 0.01 * dist[reach[:, 1], reach[:, 0]]))
+            cands = [dict(blob=b, walk=False, cen=P[:, :2].mean(0), goal=tuple(reach[k]), cost=float(dist[reach[k][1], reach[k][0]]),
+                          size=len(b), rank=r_)]
+            closest = (f"; no free spot {standoff:.1f} m from #{r_ + 1}, so it goes as close as it can "
+                       f"({dm[k]:.1f} m from it)" + boxed)
     if not cands:
-        out["msg"] = (f"{len(groups)} blob(s) found but none reachable"
-                      + ("" if allow_unknown else " (even through unseen space)"))
+        out["msg"] = (f"{len(groups)} detection(s) but none reachable"
+                      + ("" if allow_unknown else " (even through unseen space)") + boxed)
         return out
     skipped = ""
     if pick == "rank":
-        later = [c for c in cands if c["rank"] >= rank_from]
-        c = min(later or cands, key=lambda c: c["rank"])
-        if c["rank"] > rank_from:                           # the better-ranked ones had no reachable spot
-            first, last = rank_from + 1, c["rank"]
-            skipped = (f"; skipped #{first}" + (f"-#{last}" if last > first else "")
-                       + " (no reachable spot " + (f"{standoff:.1f} m from them" if standoff else "next to them")
-                       + (")" if allow_unknown or unk else
-                          " through seen space; `unknown on` lets it go through unseen space, stopping to look first)"))
+        c = cands[0]
     elif pick == "biggest":
         c = max(cands, key=lambda c: c["size"])
     elif pick == "farthest":
@@ -315,9 +337,9 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
     out.update(ok=True, path=path, goal=(gx, gy, yaw), blob=target_points[c["blob"]], rank=c["rank"], looking=looking,
                msg=(f"{len(groups)} candidate(s), chose " + (f"#{c['rank'] + 1}" if pick == "rank" else pick)
                     + f" ({c['size']} blocks, "
-                    f"{'walkable: goal on it' if c['walk'] else f'goal {standoff:.1f} m off, facing it'}); "
+                    f"{'walkable: goal on it' if c['walk'] else ('goal as close as it gets' if closest else f'goal {standoff:.1f} m off, facing it')}); "
                     f"path {length:.1f} m, {len(path)} waypoints"
-                    + ("; CROSSES UNSEEN SPACE" if used_unknown else "") + look_note + skipped))
+                    + ("; CROSSES UNSEEN SPACE" if used_unknown else "") + look_note + skipped + closest))
     return out
 
 
