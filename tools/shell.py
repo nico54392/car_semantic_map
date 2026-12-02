@@ -84,7 +84,7 @@ class Shell(Node):
         self.kw = dict(base_height=float(P("base_height", 0.30)), cell=float(P("cell", 0.10)),
                        standoff=float(P("standoff", 1.0)), min_blocks=int(P("min_blocks", 5)),
                        step=float(P("step", 0.12)), clearance=float(P("clearance", 0.55)),
-                       inflate=float(P("inflate", 0.35)), soft=float(P("soft", 0.30)), look=float(P("look", 1.0)),
+                       inflate=float(P("inflate", 0.05)), soft=float(P("soft", 0.30)), look=float(P("look", 1.0)),
                        floor_tol=float(P("floor_tol", 0.08)))
         self.pick, self.allow_unknown, self.rank_from, self.start_xy = "rank", False, 0, None
         self.chosen = None                                    # (x, y) of the instance you picked; None = no path yet
