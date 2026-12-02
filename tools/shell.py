@@ -11,6 +11,7 @@ robot.
   pick nearest          instead of the ranking: nearest (by path) | biggest | farthest | rank
   standoff 1.2          stop this far from objects (m)        unknown on|off   allow unseen space
   look 1.0              before unseen floor: stop this far from it and look first (0 = cross blind)
+  plan inflate 0.25     planner setting (inflate, soft, step, clearance, floor_tol, cell...); `plan` lists them
   from 2.0 1.5          plan from this map point (testing)    from robot       back to the robot
   t 0.4                 detection gate (a cluster's own probability)
   set det_min 8         any mapper setting (det_block, det_rank_T, l_max, max_depth, ...)
@@ -54,6 +55,7 @@ HELP = """  chair                 look for it: ranked detections + path to #1 (r
   pick nearest          instead of the ranking: nearest (by path) | biggest | farthest | rank
   standoff 1.2          stop this far from objects (m)        unknown on|off   allow unseen space
   look 1.0              before unseen floor: stop this far from it and look first (0 = cross blind)
+  plan inflate 0.25     planner setting (inflate, soft, step, clearance, floor_tol, cell...); `plan` lists them
   from 2.0 1.5          plan from this map point (testing)    from robot       back to the robot
   t 0.4                 detection gate (a cluster's own probability)
   set det_min 8         any mapper setting (det_block, det_rank_T, l_max, max_depth, ...)
@@ -80,7 +82,8 @@ class Shell(Node):
         self.kw = dict(base_height=float(P("base_height", 0.30)), cell=float(P("cell", 0.10)),
                        standoff=float(P("standoff", 1.0)), min_blocks=int(P("min_blocks", 5)),
                        step=float(P("step", 0.12)), clearance=float(P("clearance", 0.55)),
-                       inflate=float(P("inflate", 0.35)), soft=float(P("soft", 0.30)), look=float(P("look", 1.0)))
+                       inflate=float(P("inflate", 0.35)), soft=float(P("soft", 0.30)), look=float(P("look", 1.0)),
+                       floor_tol=float(P("floor_tol", 0.08)))
         self.pick, self.allow_unknown, self.rank_from, self.start_xy = "rank", False, 0, None
         self.prompt, self.dets, self.legend, self.status = "", None, None, None
         self.all = self.match = None
@@ -299,6 +302,15 @@ def main():
                 node.kw["standoff"] = float(rest); print(f"  standoff {rest} m")
             except ValueError:
                 print("  standoff <metres>")
+            continue
+        if head == "plan":
+            k, _, v = rest.partition(" ")
+            if k in node.kw and k not in ("min_blocks",):
+                try:
+                    node.kw[k] = float(v); node.want = True; print(f"  planner {k} = {v}"); continue
+                except ValueError:
+                    pass
+            print("  " + "   ".join(f"{k} {v:g}" for k, v in node.kw.items()) + "\n  plan <name> <value>, e.g. plan inflate 0.25")
             continue
         if head == "look":
             try:
