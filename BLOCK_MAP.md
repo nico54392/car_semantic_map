@@ -82,3 +82,20 @@ draws it in RViz. It never sends anything to the robot.
   anything else -> goal `standoff` m away, facing it; `pick nearest|biggest|farthest` (nearest = by path)
 - replans every 2 s while a prompt is set, so the path follows the map as it grows
 - RViz: "plan: path", "plan: goal", "plan: target", "plan: grid it planned on" (off by default)
+
+## Detections: what counts as "the chair" (12-02)
+"Use both" rule, `OnlineEmbeddingMap.detect()`:
+1. **candidate blocks**: P(prompt beats the block classes) ≥ `det_block` (0.3, lenient)
+2. **clusters**: candidates touching on the grid (26 neighbours); fewer than `det_min` (5) blocks = noise
+3. **gate (absolute)**: the cluster's averaged embedding (weighted by how much each block was seen) must itself reach
+   P ≥ `threshold` (0.5, console `t`) against the classes. If the thing isn't there, nothing passes
+4. **rank (relative)**: softmax ACROSS the surviving clusters of `det_rank_T` (100) × cosine(cluster, prompt) →
+   the probability each one is "the one" (sums to 1; flat = unsure, check several)
+
+Outputs: `/semantic_map/matches` = the detections' blocks coloured by rank (#1 red, #2 orange, #3 yellow, rest pink;
+intensity = rank), `/semantic_map/detection_markers` (box + "#1 chair 0.82" label per detection),
+`/semantic_map/detections` (JSON: rank, size, centroid, box, p_gate, p_rank, cos). The console prints the list; the
+planner goes for #1 (`next` / `prev` step through the ranking). Console: `t 0.4`, `set det_min 8`,
+`set det_block 0.25`, `set det_rank_T 50`.
+Synthetic check: "chair" → 2 detections (3 stray single blocks dropped, the clear chair #1), "desk" → 1 (doesn't
+take the weaker chair), "fire extinguisher" (not there) → none.
