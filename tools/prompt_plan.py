@@ -193,11 +193,13 @@ def blobs(points, cell, min_blocks=5):
 
 
 def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, standoff=1.0, pick="rank",
-         allow_unknown=False, min_blocks=5, walk_tol=0.10, groups=None, rank_from=0, **grid_kw):
+         allow_unknown=False, min_blocks=5, walk_tol=0.10, groups=None, rank_from=0, look=1.0, **grid_kw):
     """-> dict(ok, msg, path (N,2), goal (x, y, yaw), floor_z, grid, blob (points), rank, info)
     groups: index arrays into target_points, best first (the mapper's ranked detections); without them, the
     target blocks are grouped here. pick: rank (the best reachable detection from rank_from on) | nearest
-    (by path) | biggest | farthest"""
+    (by path) | biggest | farthest
+    look: if the path crosses floor nobody has seen yet, it stops `look` m before the first unseen cell, facing
+    it, so the camera can check it's floor; replanning then carries on once it's mapped (0 = cross blind)"""
     rxy = np.asarray(robot_xyz[:2], float)
     fz = floor_height(all_points, robot_xyz[2] - base_height) if len(all_points) else robot_xyz[2] - base_height
     g = Grid(all_points, rxy, fz, cell=cell, **grid_kw)
@@ -259,7 +261,7 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
             skipped = (f"; skipped #{first}" + (f"-#{last}" if last > first else "")
                        + " (no reachable spot " + (f"{standoff:.1f} m from them" if standoff else "next to them")
                        + (")" if allow_unknown or unk else
-                          " through seen space; `unknown on` lets it cross unseen space)"))
+                          " through seen space; `unknown on` lets it go through unseen space, stopping to look first)"))
     elif pick == "biggest":
         c = max(cands, key=lambda c: c["size"])
     elif pick == "farthest":
@@ -273,6 +275,25 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
             break
         cells.append((int(p[0]), int(p[1])))
     cells = cells[::-1]
+    look_note, looking = "", False
+    unseen = [k for k, (i, j) in enumerate(cells) if g.state[j, i] == UNKNOWN]
+    if unseen and look > 0:                                  # never cross unseen floor blind: stop and look first
+        u = unseen[0]
+        cu = np.array(cells[u], float)
+        k = 0
+        for m in range(u - 1, -1, -1):
+            if np.linalg.norm(np.array(cells[m], float) - cu) * g.cell >= look:
+                k = m
+                break
+        aim = np.array(cells[min(u + int(round(0.5 / g.cell)), len(cells) - 1)], float)  # a bit into the unseen bit
+        cells = cells[:k + 1]
+        looking = True
+        if k == 0:
+            look_note = ("; at the edge of unseen floor: turn to face it and let the camera map it. If it stays "
+                         "unseen it may not be floor (a drop, glass, very dark floor): not crossing")
+        else:
+            look_note = (f"; path crosses unseen floor: stops {look:.1f} m before it, facing it, "
+                         "and carries on once the camera has mapped it")
     short = [cells[0]]                                       # shortcut where the straight line stays as cheap
     k = 0
     while k < len(cells) - 1:
@@ -282,18 +303,21 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
         short.append(cells[m]); k = m
     path = g.to_xy(np.array(short))
     gx, gy = path[-1]
-    if c["walk"] or len(path) < 2:
+    if looking:
+        ax, ay = g.to_xy(aim)
+        yaw = math.atan2(ay - gy, ax - gx)
+    elif c["walk"] or len(path) < 2:
         yaw = math.atan2(path[-1][1] - path[-2][1], path[-1][0] - path[-2][0]) if len(path) >= 2 else 0.0
     else:
         yaw = math.atan2(c["cen"][1] - gy, c["cen"][0] - gx)   # face the thing
     length = float(np.sum(np.linalg.norm(np.diff(path, axis=0), axis=1))) if len(path) > 1 else 0.0
     used_unknown = bool(np.any(g.state[np.array(cells)[:, 1], np.array(cells)[:, 0]] == UNKNOWN))
-    out.update(ok=True, path=path, goal=(gx, gy, yaw), blob=target_points[c["blob"]], rank=c["rank"],
+    out.update(ok=True, path=path, goal=(gx, gy, yaw), blob=target_points[c["blob"]], rank=c["rank"], looking=looking,
                msg=(f"{len(groups)} candidate(s), chose " + (f"#{c['rank'] + 1}" if pick == "rank" else pick)
                     + f" ({c['size']} blocks, "
                     f"{'walkable: goal on it' if c['walk'] else f'goal {standoff:.1f} m off, facing it'}); "
                     f"path {length:.1f} m, {len(path)} waypoints"
-                    + ("; CROSSES UNSEEN SPACE" if used_unknown else "") + skipped))
+                    + ("; CROSSES UNSEEN SPACE" if used_unknown else "") + look_note + skipped))
     return out
 
 
