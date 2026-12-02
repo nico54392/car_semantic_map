@@ -191,6 +191,9 @@ class SemanticMapper(Node):
 
         self.load_path = P("load", "")                          # a saved map (embedded_map.npz or its folder) to start from
         self.load_cam_z = P("load_cam_z", 0.08)                # camera above base_link (m), for the stand-in robot pose
+        self.standin = bool(P("standin", True))               # loaded map + no robot: fake a robot pose (offline)
+        self.wait_localized = bool(P("wait_localized", False)) # resume: add nothing until RTAB-Map knows where it is
+        P("localized", False)                                  # shell `localized`: start extending without waiting
         if self.load_path:
             lp = Path(self.load_path).expanduser()
             lp = lp / "embedded_map.npz" if lp.is_dir() else lp
@@ -209,8 +212,10 @@ class SemanticMapper(Node):
         if self.load_path:
             n = self.map.load(Path(self.load_path).expanduser())
             self.get_logger().info(f"loaded {n} blocks ({len(self.map.keyframes)} keyframes, voxel {self.voxel}) "
-                                   f"from {self.load_path}: offline mode, prompts / detections / planner work as live")
-            self.publish_standin_pose()
+                                   f"from {self.load_path}" + (": offline mode, prompts / detections / planner work "
+                                   "as live" if self.standin else ": resuming it live"))
+            if self.standin:
+                self.publish_standin_pose()
         self.lock = threading.Lock()
         self.jobs = queue.Queue(maxsize=1)                     # newest keyframe only; PE-B runs in a worker
         self.last_kf, self.t_last_kf, self.cam_pose = None, 0.0, None
@@ -256,7 +261,28 @@ class SemanticMapper(Node):
         threading.Thread(target=self.worker, daemon=True).start()
         self.get_logger().info(f"waiting for {self.rgb_topic} + {self.depth_topic} + {self.info_topic}, "
                                f"pose from {'TF (' + self.map_frame + ' <- camera frame)' if self.pose_source == 'tf' else self.pose_topic}")
+        self.localized, self.n_wait_loc = not self.wait_localized, 0
+        if self.wait_localized:                                # resume: RTAB-Map in localization mode on the old database
+            from geometry_msgs.msg import PoseWithCovarianceStamped
+            from std_srvs.srv import Empty
+            self.create_subscription(PoseWithCovarianceStamped, P("localize_topic", "/rtabmap/localization_pose"),
+                                     lambda m: self.set_localized("RTAB-Map recognised the place"), 10)
+            self.mapping_client = self.create_client(Empty, P("mapping_service", "/rtabmap/set_mode_mapping"))
+            self.get_logger().info("resume: adding nothing until RTAB-Map relocalizes in the old map. Point the camera "
+                                   "at somewhere it mapped before (shell: `localized` to start anyway)")
         self.ready = True                                      # from here on, parameter changes act (startup reads them above)
+
+    def set_localized(self, why):
+        """resume: RTAB-Map knows where it is in the old map -> switch it to mapping (extend) and start adding views"""
+        if self.localized:
+            return
+        self.localized = True
+        self.get_logger().info(f"relocalized ({why}): extending the old map from here")
+        try:
+            from std_srvs.srv import Empty
+            self.mapping_client.call_async(Empty.Request())
+        except Exception as e:
+            self.get_logger().warn(f"couldn't switch RTAB-Map to mapping ({e}): it keeps localizing only")
 
     # ---- parameters / prompt
     def on_params(self, params):
@@ -267,13 +293,16 @@ class SemanticMapper(Node):
                 self.set_prompt(p.value, from_param=True)
             elif p.name == "threshold":
                 self.set_threshold(p.value, from_param=True)
+            elif p.name == "localized" and p.value:
+                self.set_localized("by hand")
             elif p.name == "load" and p.value:
                 self.load_path = str(p.value)
                 try:
                     with self.lock:
                         n = self.map.load(Path(self.load_path).expanduser())
                         self.dirty = True
-                    self.publish_standin_pose()
+                    if self.standin:
+                        self.publish_standin_pose()
                     self.get_logger().info(f"loaded {n} blocks from {self.load_path}")
                 except Exception as e:
                     self.get_logger().error(f"could not load {self.load_path}: {e}")
@@ -342,6 +371,9 @@ class SemanticMapper(Node):
 
     # ---- frames -> keyframes
     def on_frame(self, rgb_msg, depth_msg, info_msg, labels_msg=None):
+        if not self.localized:                                 # resume: poses aren't in the old map's frame yet
+            self.n_wait_loc += 1
+            return
         frame = depth_msg.header.frame_id or info_msg.header.frame_id
         st = depth_msg.header.stamp
         t_img = st.sec + st.nanosec * 1e-9
@@ -564,7 +596,8 @@ class SemanticMapper(Node):
             "pose_lag_s": None if self.lag is None else round(float(self.lag), 2),
             "waiting": len(self.pending), "dropped_no_pose": int(self.n_dropped),
             "prompt": self.prompt, "detections": len(self.dets) if self.prompt else 0,
-            "offline": bool(self.load_path)})))
+            "offline": bool(self.load_path) and self.standin,
+            "localizing": not self.localized, "frames_waiting_localize": int(self.n_wait_loc)})))
 
     def publish_standin_pose(self):
         """offline (load:=...): a static TF map -> base_link at the last keyframe (camera position, height minus

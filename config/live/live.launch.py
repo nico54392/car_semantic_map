@@ -3,6 +3,7 @@
 #   source /opt/ros/humble/setup.bash && cd ~/nico_ws/src/car_semantic_map
 #   ros2 launch config/live/live.launch.py                          # live, robot running ~/robot_up.py
 #   ros2 launch config/live/live.launch.py load:=$HOME/nico_ws/scenes/live_20261202_1240   # offline, saved map
+#   ros2 launch config/live/live.launch.py resume:=$HOME/nico_ws/scenes/live_20261202_1240 # live: add to that map
 #   ros2 launch config/live/live.launch.py cam_x:=0.28 cam_z:=0.10 cam_pitch:=0.26 rviz:=false
 #
 # Terminal 2: python3 tools/shell.py   (prompts, detections, paths, save / load)
@@ -17,10 +18,17 @@
 #   health              one status line every 3 s + plain-words warnings
 #   RViz
 # Offline (load:=...): only the mapper (loads the map, stand-in robot pose), health and RViz.
+# Every live run is a folder ~/nico_ws/scenes/live_<time>/: RTAB-Map's database (rtabmap.db, written when you Ctrl-C)
+# + the block map (embedded_map.npz, shell `save`) + keyframes/.
+# Resume (resume:=<such a folder>): a new run folder starts from a COPY of that rtabmap.db (the old folder is never
+# touched); RTAB-Map runs in localization mode on it, the mapper loads the old block map and adds nothing until
+# RTAB-Map recognises the place (/rtabmap/localization_pose), then switches RTAB-Map to mapping and extends both.
 #
 # The mapper needs torch + open_clip: `python` = that interpreter (default: conda env nico_clip). Its lib/ goes first on
 # LD_LIBRARY_PATH (else it loads the system OpenSSL and fails), HF_HUB_OFFLINE=1 (weights already cached).
 import os
+import shutil
+import time
 from pathlib import Path
 
 from launch import LaunchDescription
@@ -55,8 +63,24 @@ def sys_py(script, name, extra=(), respawn=False):
 
 
 def setup(ctx):
+    from launch.actions import LogInfo
     offline = bool(arg("load", ctx))
+    resume = os.path.expanduser(arg("resume", ctx)) if arg("resume", ctx) else ""
     out = []
+    run = Path.home() / "nico_ws" / "scenes" / time.strftime("live_%Y%m%d_%H%M%S")
+    db = run / "rtabmap.db"
+    if resume:
+        old_db = Path(resume) / "rtabmap.db"
+        if not old_db.exists():
+            return [LogInfo(msg=f"resume: no rtabmap.db in {resume}, so it can't relocalize there. Copy the run's "
+                                "database in (it was ~/.ros/rtabmap.db before 12-02) or start a new map.")]
+        if not (Path(resume) / "embedded_map.npz").exists():
+            return [LogInfo(msg=f"resume: no embedded_map.npz in {resume} (type `save` in the shell during a run)")]
+    if not offline:
+        run.mkdir(parents=True, exist_ok=True)
+        if resume:
+            shutil.copy2(Path(resume) / "rtabmap.db", db)
+            out.append(LogInfo(msg=f"resume: {resume} -> new run {run} (RTAB-Map relocalizes on a copy of its database)"))
     if not offline:
         out.append(sys_py("zip_recv.py", "zip_recv", respawn=True))
         out.append(Node(package="tf2_ros", executable="static_transform_publisher", name="camera_mount_tf",
@@ -68,7 +92,8 @@ def setup(ctx):
                         arguments=["--x", "0", "--y", arg("cam_color_y", ctx), "--z", "0",
                                    "--qx", "-0.5", "--qy", "0.5", "--qz", "-0.5", "--qw", "0.5",
                                    "--frame-id", "camera_link", "--child-frame-id", "camera_color_optical_frame"]))
-        rt = {"rtabmap_args": "--delete_db_on_start", "rgb_topic": "/cam/color/image_raw",
+        rt = {"rtabmap_args": "" if resume else "--delete_db_on_start", "database_path": str(db),
+              "localization": "true" if resume else "false", "rgb_topic": "/cam/color/image_raw",
               "depth_topic": "/cam/depth/image_raw", "camera_info_topic": "/cam/color/camera_info",
               "frame_id": "base_link", "visual_odometry": "false", "odom_topic": "/cam/odom",
               "approx_sync": "true", "rgbd_sync": "true", "qos": "2", "topic_queue_size": "50",
@@ -85,6 +110,10 @@ def setup(ctx):
     cmd = [py, str(REPO / "tools" / "semantic_mapper.py"), "--ros-args", "--params-file", arg("params", ctx)]
     if offline:
         cmd += ["-p", f"load:={os.path.expanduser(arg('load', ctx))}"]
+    else:
+        cmd += ["-p", f"out_dir:={run}"]
+        if resume:
+            cmd += ["-p", f"load:={resume}", "-p", "standin:=false", "-p", "wait_localized:=true"]
     out.append(ExecuteProcess(cmd=cmd, env=env, output="screen", name="semantic_mapper",
                               respawn=not offline, respawn_delay=3.0))
     out.append(sys_py("health.py", "health"))
@@ -96,6 +125,7 @@ def setup(ctx):
 
 def generate_launch_description():
     a = [("load", "", "saved map (folder with embedded_map.npz): offline mode, no robot needed"),
+         ("resume", "", "a run folder (rtabmap.db + embedded_map.npz): live, relocalize in it and keep adding"),
          ("params", str(REPO / "config" / "live" / "live.yaml"), "mapper settings"),
          ("cam_x", "0.30", "camera forward of base_link (m) - MEASURE"), ("cam_y", "0.0", ""),
          ("cam_z", "0.08", "camera above base_link (m) - MEASURE"), ("cam_pitch", "0.0", "rad, + = tilted down"),

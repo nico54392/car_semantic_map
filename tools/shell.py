@@ -12,6 +12,7 @@ robot.
   pick nearest          instead of the ranking: nearest (by path) | biggest | farthest | rank
   standoff 1.2          stop this far from objects (m)        unknown on|off   allow unseen space
   look 1.0              before unseen floor: stop this far from it and look first (0 = cross blind)
+  localized             resume: start adding to the old map without waiting for RTAB-Map to recognise the place
   grid                  what the planner sees around the robot (floor height, obstacle counts)
   plan inflate 0.25     planner setting (inflate, soft, step, clearance, floor_tol, cell...); `plan` lists them
   from 2.0 1.5          plan from this map point (testing)    from robot       back to the robot
@@ -58,6 +59,7 @@ HELP = """  chair                 look for it: ranked detections; then pick one 
   pick nearest          instead of the ranking: nearest (by path) | biggest | farthest | rank
   standoff 1.2          stop this far from objects (m)        unknown on|off   allow unseen space
   look 1.0              before unseen floor: stop this far from it and look first (0 = cross blind)
+  localized             resume: start adding to the old map without waiting for RTAB-Map to recognise the place
   grid                  what the planner sees around the robot (floor height, obstacle counts)
   plan inflate 0.25     planner setting (inflate, soft, step, clearance, floor_tol, cell...); `plan` lists them
   from 2.0 1.5          plan from this map point (testing)    from robot       back to the robot
@@ -343,6 +345,8 @@ def main():
             except ValueError:
                 print("  standoff <metres>")
             continue
+        if line == "localized":
+            print("  " + node.set_param("localized", True) + " (the mapper starts adding to the old map now)"); continue
         if line == "grid":
             print("  " + (getattr(node, "last_diag", "") or "no plan yet (pick a detection first)")); continue
         if head == "plan":

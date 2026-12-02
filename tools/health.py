@@ -98,6 +98,10 @@ class Health(Node):
             last = s.get("last_keyframe_s")
             parts.append(f"{s['keyframes']} keyframes, {s['shown']}/{s['blocks']} blocks"
                          + ("" if last is None or offline else f", last {last:.0f} s ago"))
+            if s.get("localizing"):
+                parts.append(f"RELOCALIZING ({s.get('frames_waiting_localize', 0)} frames held back)")
+                warn.append("resuming an old map: nothing is added until RTAB-Map recognises the place. Drive/turn so "
+                            "the camera sees somewhere it mapped before (shell: `localized` to start anyway)")
             if s.get("dropped_no_pose"):
                 parts.append(f"{s['dropped_no_pose']} frames without pose")
             if s.get("prompt"):
