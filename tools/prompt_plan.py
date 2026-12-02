@@ -250,9 +250,16 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
         out["msg"] = (f"{len(groups)} blob(s) found but none reachable"
                       + ("" if allow_unknown else " (even through unseen space)"))
         return out
+    skipped = ""
     if pick == "rank":
         later = [c for c in cands if c["rank"] >= rank_from]
         c = min(later or cands, key=lambda c: c["rank"])
+        if c["rank"] > rank_from:                           # the better-ranked ones had no reachable spot
+            first, last = rank_from + 1, c["rank"]
+            skipped = (f"; skipped #{first}" + (f"-#{last}" if last > first else "")
+                       + " (no reachable spot " + (f"{standoff:.1f} m from them" if standoff else "next to them")
+                       + (")" if allow_unknown or unk else
+                          " through seen space; `unknown on` lets it cross unseen space)"))
     elif pick == "biggest":
         c = max(cands, key=lambda c: c["size"])
     elif pick == "farthest":
@@ -286,7 +293,7 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
                     + f" ({c['size']} blocks, "
                     f"{'walkable: goal on it' if c['walk'] else f'goal {standoff:.1f} m off, facing it'}); "
                     f"path {length:.1f} m, {len(path)} waypoints"
-                    + ("; CROSSES UNSEEN SPACE" if used_unknown else "")))
+                    + ("; CROSSES UNSEEN SPACE" if used_unknown else "") + skipped))
     return out
 
 
