@@ -18,6 +18,7 @@ One status line every few seconds:  camera 6.0 Hz | odom 49 Hz | 0.31 MB/s | cam
 Ctrl-C stops everything.
 
 Options: --rgb 424x240x6 --depth 640x480x6 --stale 6 --verbose (show every child log line)
+         --param depth_module.emitter_enabled:=0   (any extra camera parameter; repeatable)
 """
 import argparse
 import os
@@ -97,6 +98,8 @@ def main():
     ap.add_argument("--depth", default="640x480x6")
     ap.add_argument("--stale", type=float, default=6.0, help="restart the camera after this many s without frames")
     ap.add_argument("--dir", default=str(Path(__file__).resolve().parent), help="where zip_send.py / odom_udp.py are")
+    ap.add_argument("--param", action="append", default=[],
+                    help="extra camera parameter, repeatable, e.g. --param depth_module.emitter_enabled:=0")
     ap.add_argument("--verbose", action="store_true")
     a = ap.parse_args()
 
@@ -149,6 +152,8 @@ def main():
                "-p", "enable_gyro:=false", "-p", "enable_accel:=false",
                "-p", "enable_infra1:=false", "-p", "enable_infra2:=false",
                "-p", "publish_tf:=false", "-p", "initial_reset:=true"]
+    for extra in a.param:
+        cam_cmd += ["-p", extra]
     kids = {
         "camera": Child("camera", cam_cmd, wlan, on_line),
         "odom": Child("odom", ["python3", str(Path(a.dir) / "odom_udp.py")], eth0, on_line),
