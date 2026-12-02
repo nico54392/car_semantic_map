@@ -1,0 +1,30 @@
+# Settings for the live semantic map (config/live/live.launch.py). One place instead of a page of -p flags.
+# Any of these can still be changed while running from the shell: `set <name> <value>`, `t 0.4`, `classes ...`.
+semantic_mapper:
+  ros__parameters:
+    # inputs (from zip_recv)
+    rgb_topic: /cam/color/image_raw
+    depth_topic: /cam/depth/image_raw
+    info_topic: /cam/color/camera_info
+    pose_source: tf
+    map_frame: map
+    # map
+    voxel: 0.05
+    max_depth: 3.0
+    stride: 2
+    weight: view_depth
+    max_weight: 20.0
+    # keyframes
+    kf_angle: 10.0
+    kf_still: 3.0
+    max_rot_speed: 20.0
+    # block classes (what prompts compete against, and the class colours)
+    classes: "floor, wall, door, desk, chair, person, robot, cabinet, box, cable, ceiling"
+    # occupancy filter (noise + things that left)
+    occupancy: true
+    # detections: lenient candidates -> clusters -> gate on each cluster -> ranking
+    threshold: 0.5
+    det_block: 0.3
+    det_min: 5
+    det_rank_T: 100.0
+    publish_rate: 1.0

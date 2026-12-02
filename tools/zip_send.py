@@ -65,7 +65,8 @@ class Send(Node):
             self.create_timer(0.005, self.poll_udp)
             odom = (odom + " + " if odom else "") + "udp:%d (odom_udp.py)" % udp
         self.n, self.bytes, self.n_odom, self.last_odom = 0, 0, 0, 0.0
-        self.create_timer(5.0, self.report)
+        self.period = float(self.declare_parameter("report_period", 5.0).value)
+        self.create_timer(self.period, self.report)
         self.get_logger().info("compressing %s (jpeg q=%d) and %s (png) -> /zip/color, /zip/depth; odometry %s -> /zip/odom"
                                % (rgb, self.q, dep, odom or "off"))
 
@@ -123,9 +124,10 @@ class Send(Node):
         self.bytes += len(m.data)
 
     def report(self):
-        odom = ", odom %.0f Hz" % (self.n_odom / 5) if self.n_odom else ", no odometry"
+        T = self.period
+        odom = ", odom %.0f Hz" % (self.n_odom / T) if self.n_odom else ", no odometry"
         if self.n:
-            self.get_logger().info("%.1f msg/s, %.2f MB/s%s" % (self.n / 5, self.bytes / 5 / 1e6, odom))
+            self.get_logger().info("%.1f msg/s, %.2f MB/s%s" % (self.n / T, self.bytes / T / 1e6, odom))
         else:
             self.get_logger().warn("no camera images yet" + odom)
         self.n, self.bytes, self.n_odom = 0, 0, 0

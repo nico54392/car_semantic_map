@@ -49,6 +49,10 @@ from geometry_msgs.msg import PoseStamped, PoseArray, Pose
 from std_msgs.msg import String, Float32
 from std_srvs.srv import Trigger
 import message_filters
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, HistoryPolicy
+# map outputs are sent only when they change; "latched" so an RViz / shell opened later still gets the latest
+LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE,
+                     history=HistoryPolicy.KEEP_LAST)
 from tf2_ros import Buffer, TransformListener
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -229,18 +233,20 @@ class SemanticMapper(Node):
         message_filters.ApproximateTimeSynchronizer(subs, 10, 0.1).registerCallback(self.on_frame)
         self.create_subscription(String, "/semantic_map/prompt", lambda m: self.set_prompt(m.data), 10)
         self.create_subscription(Float32, "/semantic_map/threshold", lambda m: self.set_threshold(m.data), 10)
-        self.pub_cloud = self.create_publisher(PointCloud2, "/semantic_map/cloud", 1)
-        self.pub_match = self.create_publisher(PointCloud2, "/semantic_map/matches", 1)
-        self.pub_heat = self.create_publisher(PointCloud2, "/semantic_map/heat", 1)
-        self.pub_info = self.create_publisher(String, "/semantic_map/score_info", 1)   # which prompt the clouds show
-        self.pub_dets = self.create_publisher(String, "/semantic_map/detections", 1)   # ranked detections, JSON
+        self.pub_cloud = self.create_publisher(PointCloud2, "/semantic_map/cloud", LATCHED)
+        self.pub_match = self.create_publisher(PointCloud2, "/semantic_map/matches", LATCHED)
+        self.pub_heat = self.create_publisher(PointCloud2, "/semantic_map/heat", LATCHED)
+        self.pub_info = self.create_publisher(String, "/semantic_map/score_info", LATCHED)   # which prompt the clouds show
+        self.pub_dets = self.create_publisher(String, "/semantic_map/detections", LATCHED)   # ranked detections, JSON
         from visualization_msgs.msg import MarkerArray
-        self.pub_det_mk = self.create_publisher(MarkerArray, "/semantic_map/detection_markers", 1)
+        self.pub_det_mk = self.create_publisher(MarkerArray, "/semantic_map/detection_markers", LATCHED)
         self.dets, self.dets_msg, self.det_markers = [], None, None
         self.score_info = None
-        self.pub_kf = self.create_publisher(PoseArray, "/semantic_map/keyframes", 1)
-        self.pub_blocks = self.create_publisher(PointCloud2, "/semantic_map/blocks", 1)
-        self.pub_legend = self.create_publisher(String, "/semantic_map/legend", 1)
+        self.pub_kf = self.create_publisher(PoseArray, "/semantic_map/keyframes", LATCHED)
+        self.pub_blocks = self.create_publisher(PointCloud2, "/semantic_map/blocks", LATCHED)
+        self.pub_legend = self.create_publisher(String, "/semantic_map/legend", LATCHED)
+        self.pub_status = self.create_publisher(String, "/semantic_map/status", 10)      # 1 Hz health, JSON
+        self.t_last_kf, self.empty_sent = 0.0, False
         self.blocks_msg = self.legend_msg = None
         self.create_service(Trigger, "/semantic_map/save", self.srv_save)
         self.create_service(Trigger, "/semantic_map/clear", self.srv_clear)
@@ -258,6 +264,17 @@ class SemanticMapper(Node):
                 self.set_prompt(p.value, from_param=True)
             elif p.name == "threshold":
                 self.set_threshold(p.value, from_param=True)
+            elif p.name == "load" and p.value:
+                self.load_path = str(p.value)
+                try:
+                    with self.lock:
+                        n = self.map.load(Path(self.load_path).expanduser())
+                        self.dirty = True
+                    self.publish_standin_pose()
+                    self.get_logger().info(f"loaded {n} blocks from {self.load_path}")
+                except Exception as e:
+                    self.get_logger().error(f"could not load {self.load_path}: {e}")
+                    return SetParametersResult(successful=False, reason=str(e))
             elif p.name in ("det_block", "det_min", "det_rank_T"):
                 setattr(self, p.name, float(p.value)); self.dirty = True
             elif p.name == "mode":
@@ -411,6 +428,7 @@ class SemanticMapper(Node):
                                     n_labels=None if labels is None else N_LABELS)
                 self.dirty = True
                 k = len(self.map.keyframes)
+                self.t_last_kf = time.time()
             if self.record:
                 try:
                     save_keyframe(Path(self.out_dir) / "keyframes", self.n_rec, rgb, depth, K, T, labels, self.gt_classes)
@@ -429,22 +447,26 @@ class SemanticMapper(Node):
 
     # ---- output
     def publish(self):
-        """rebuild the clouds only when something changed; republish every tick so late RViz windows see them"""
+        """status every tick; the map outputs only when something changed (latched, so late viewers get them)"""
+        self.publish_status()
         if self.map.n == 0:
-            # empty map (just started or cleared): publish empty clouds so RViz drops the previous run's points
-            z3, z = np.zeros((0, 3), np.float32), np.zeros(0, np.float32)
-            empty = make_cloud(z3, z, np.zeros((0, 3), np.uint8), self.map_frame, self.get_clock().now().to_msg())
-            self.pub_cloud.publish(empty); self.pub_match.publish(empty); self.pub_heat.publish(empty)
-            self.pub_kf.publish(self.keyframe_msg([]))
-            self.pub_blocks.publish(empty)
+            # empty map (just started or cleared): empty clouds once, so RViz drops the previous run's points
+            if not self.empty_sent:
+                z3, z = np.zeros((0, 3), np.float32), np.zeros(0, np.float32)
+                empty = make_cloud(z3, z, np.zeros((0, 3), np.uint8), self.map_frame, self.get_clock().now().to_msg())
+                for pub in (self.pub_cloud, self.pub_match, self.pub_heat, self.pub_blocks):
+                    pub.publish(empty)
+                self.pub_kf.publish(self.keyframe_msg([]))
+                self.empty_sent = True
+            return
+        self.empty_sent = False
+        if not self.dirty:
             return
         if self.dirty:
             with self.lock:
                 pts = self.map.centers if self.render == "blocks" else self.map.points
                 cols = self.map.colors
-                blocks = None
-                if self.pub_blocks.get_subscription_count() > 0 or self.pub_legend.get_subscription_count() > 0:
-                    blocks = self.map.classify_blocks(self.classes or None)
+                blocks = self.map.classify_blocks(self.classes or None)     # cached: cheap when nothing changed
                 key = (self.prompt, self.mode, tuple(self.classes), self.map.n, len(self.map.keyframes),
                        self.threshold, self.det_block, self.det_min, self.det_rank_T)
                 if self.prompt and key != self.score_key:
@@ -515,10 +537,11 @@ class SemanticMapper(Node):
         for msg, pub in zip(self.msgs, (self.pub_cloud, self.pub_match, self.pub_kf, self.pub_heat)):
             msg.header.stamp = stamp
             pub.publish(msg)
-        if self.score_info is not None and self.prompt:
-            self.pub_info.publish(self.score_info)
-        if self.dets_msg is not None and self.prompt:
-            self.pub_dets.publish(self.dets_msg)
+        if self.score_info is not None:
+            self.pub_info.publish(self.score_info if self.prompt else String(data="{}"))
+        if self.dets_msg is not None or not self.prompt:
+            self.pub_dets.publish(self.dets_msg if (self.prompt and self.dets_msg is not None)
+                                  else String(data='{"prompt": "", "detections": []}'))
         if self.det_markers is not None:
             for mk in self.det_markers.markers:
                 mk.header.stamp = stamp
@@ -528,6 +551,17 @@ class SemanticMapper(Node):
             self.pub_blocks.publish(self.blocks_msg)
         if self.legend_msg is not None:
             self.pub_legend.publish(self.legend_msg)
+
+    def publish_status(self):
+        import json
+        now = time.time()
+        self.pub_status.publish(String(data=json.dumps({
+            "keyframes": len(self.map.keyframes), "blocks": int(self.map.n), "shown": int(self.map.n_visible),
+            "last_keyframe_s": None if not self.t_last_kf else round(now - self.t_last_kf, 1),
+            "pose_lag_s": None if self.lag is None else round(float(self.lag), 2),
+            "waiting": len(self.pending), "dropped_no_pose": int(self.n_dropped),
+            "prompt": self.prompt, "detections": len(self.dets) if self.prompt else 0,
+            "offline": bool(self.load_path)})))
 
     def publish_standin_pose(self):
         """offline (load:=...): a static TF map -> base_link at the last keyframe (camera position, height minus

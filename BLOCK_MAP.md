@@ -1,3 +1,25 @@
+# Live block map: quick start (12-02, simplified)
+
+**Robot (one terminal).** Copy once: `scp tools/robot_up.py tools/zip_send.py tools/odom_udp.py unitree@192.168.2.18:~/`
+```bash
+python3 ~/robot_up.py          # camera + odometry + sender, restarts the camera when it drops out, one status line
+```
+**PC terminal 1** (plain terminal, not conda): `source /opt/ros/humble/setup.bash && cd ~/nico_ws/src/car_semantic_map`
+```bash
+ros2 launch config/live/live.launch.py                     # live: receiver, camera TFs, RTAB-Map, mapper, health, RViz
+ros2 launch config/live/live.launch.py load:=$HOME/nico_ws/scenes/live_<time>     # offline: a saved map, no robot
+```
+Mount: `cam_x:=0.30 cam_z:=0.08 cam_pitch:=0.0` (measure). Settings: `config/live/live.yaml`.
+**PC terminal 2:** `python3 tools/shell.py`: type a word → ranked detections + path to #1; `next`, `from x y`, `t 0.4`,
+`set <param> <value>`, `save`, `load <folder>`, `reset`, `help`.
+
+What looks after itself: camera dropouts (robot_up restarts it), receiver and mapper crashes (relaunched), camera
+transforms (published on the PC, so the TF chain doesn't depend on the camera), clocks (one offset in zip_recv),
+map outputs sent only when they change (latched, late viewers still get them), path replanned only when the prompt,
+map or robot changed. Health line every 3 s says which piece stopped.
+
+---
+
 # Block map (branch `block-map`)
 
 A Minecraft-style version of the live semantic map: the world is a fixed grid of cubes (side = `voxel`), each cube

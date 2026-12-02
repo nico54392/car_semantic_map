@@ -29,7 +29,7 @@ Visualization Manager:
       Topic:
         Value: /semantic_map/heat
         Depth: 1
-        Durability Policy: Volatile
+        Durability Policy: Transient Local
         Reliability Policy: Reliable
         History Policy: Keep Last
       Style: Boxes
@@ -46,7 +46,7 @@ Visualization Manager:
       Topic:
         Value: /semantic_map/blocks
         Depth: 1
-        Durability Policy: Volatile
+        Durability Policy: Transient Local
         Reliability Policy: Reliable
         History Policy: Keep Last
       Style: Boxes
@@ -63,7 +63,7 @@ Visualization Manager:
       Topic:
         Value: /semantic_map/cloud
         Depth: 1
-        Durability Policy: Volatile
+        Durability Policy: Transient Local
         Reliability Policy: Reliable
         History Policy: Keep Last
       Style: Boxes
@@ -87,6 +87,7 @@ Visualization Manager:
       Enabled: false
       Topic:
         Value: /semantic_map/cloud
+        Durability Policy: Transient Local
         Depth: 1
         Reliability Policy: Reliable
       Style: Boxes
@@ -96,10 +97,11 @@ Visualization Manager:
       Position Transformer: XYZ
       Decay Time: 0
     - Class: rviz_default_plugins/PointCloud2
-      Name: "matches (score >= threshold)"
+      Name: "matches: detections by rank"
       Enabled: true
       Topic:
         Value: /semantic_map/matches
+        Durability Policy: Transient Local
         Depth: 1
         Reliability Policy: Reliable
       Style: Boxes
@@ -114,6 +116,7 @@ Visualization Manager:
       Enabled: true
       Topic:
         Value: /semantic_map/keyframes
+        Durability Policy: Transient Local
         Depth: 1
         Reliability Policy: Reliable
       Shape: Arrow (Flat)
@@ -123,7 +126,7 @@ Visualization Manager:
       Name: camera
       Enabled: true
       Topic:
-        Value: /camera/color/image_raw
+        Value: /cam/color/image_raw
         Depth: 1
         Reliability Policy: Best Effort
     - Class: rviz_default_plugins/Path
@@ -148,7 +151,7 @@ Visualization Manager:
       Topic:
         Value: /semantic_map/detection_markers
         Depth: 1
-        Durability Policy: Volatile
+        Durability Policy: Transient Local
         Reliability Policy: Reliable
         History Policy: Keep Last
     - Class: rviz_default_plugins/Path
