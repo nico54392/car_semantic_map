@@ -720,15 +720,30 @@ def save_keyframe(folder, i, rgb, depth, K, T, labels=None, classes=None):
                         K=np.asarray(K, float), T_world_cam=np.asarray(T, float), **extra)
 
 
+
+def quiet_shutdown():
+    """Ctrl-C: rclpy's background threads (TF listener) raise on the way out; those tracebacks only hide real errors"""
+    import threading as _th
+    names = ("ExternalShutdownException", "RCLError", "InvalidHandle")
+    old = _th.excepthook
+    _th.excepthook = lambda a: None if a.exc_type.__name__ in names else old(a)
+    old_u = sys.unraisablehook
+    sys.unraisablehook = lambda u: None if type(u.exc_value).__name__ in names else old_u(u)
+
+
 def main():
+    quiet_shutdown()
     rclpy.init()
     node = SemanticMapper()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
+    except (KeyboardInterrupt, Exception) as e:
+        if type(e).__name__ not in ("KeyboardInterrupt", "ExternalShutdownException"):
+            raise
     finally:
-        node.destroy_node(); rclpy.shutdown()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ and a plain-words warning when a piece stops: no camera frames (robot_up restart
 (RTAB-Map / TF), mapper silent. Light: images are counted without decoding them.
 """
 import json
+import sys
 import time
 
 import rclpy
@@ -75,9 +76,13 @@ class Health(Node):
             if odom < 1:
                 warn.append("no odometry (robot_up: odom / send)")
         age = self.pose_age()
+        rtab_up = "rtabmap" in self.get_node_names()
+        if not offline and not rtab_up:
+            warn.append("RTAB-Map is NOT running (it crashed: look for [rtabmap-...] errors above; restart the launch)")
         if age is None:
             parts.append("pose MISSING")
-            warn.append(f"no TF {self.map_frame} -> {self.base_frame} (RTAB-Map running? odometry arriving?)")
+            if offline or rtab_up:
+                warn.append(f"no TF {self.map_frame} -> {self.base_frame} (odometry arriving? RTAB-Map getting images?)")
         elif age > 2.0:
             parts.append(f"pose stale {age:.0f} s")
             warn.append("pose not updating (odometry stopped / RTAB-Map stalled)")
@@ -99,13 +104,26 @@ class Health(Node):
               flush=True)
 
 
+
+def quiet_shutdown():
+    """Ctrl-C: rclpy's background threads (TF listener) raise on the way out; those tracebacks only hide real errors"""
+    import threading as _th
+    names = ("ExternalShutdownException", "RCLError", "InvalidHandle")
+    old = _th.excepthook
+    _th.excepthook = lambda a: None if a.exc_type.__name__ in names else old(a)
+    old_u = sys.unraisablehook
+    sys.unraisablehook = lambda u: None if type(u.exc_value).__name__ in names else old_u(u)
+
+
 def main():
+    quiet_shutdown()
     rclpy.init()
     n = Health()
     try:
         rclpy.spin(n)
-    except KeyboardInterrupt:
-        pass
+    except (KeyboardInterrupt, Exception) as e:
+        if type(e).__name__ not in ("KeyboardInterrupt", "ExternalShutdownException"):
+            raise
     finally:
         n.destroy_node()
         if rclpy.ok():
