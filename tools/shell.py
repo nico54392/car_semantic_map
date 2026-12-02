@@ -6,7 +6,8 @@ robot.
 
     source /opt/ros/humble/setup.bash && cd ~/nico_ws/src/car_semantic_map && python3 tools/shell.py
 
-  chair                 look for it: ranked detections + path to #1 (replans when the map or the robot moves)
+  chair                 look for it: ranked detections; then pick one (replans when the map or the robot moves)
+  go 2  (or just 2)     path to that one from the ranking (no path until you pick)
   next / prev           path to the next / previous detection
   pick nearest          instead of the ranking: nearest (by path) | biggest | farthest | rank
   standoff 1.2          stop this far from objects (m)        unknown on|off   allow unseen space
@@ -50,7 +51,8 @@ from prompt_plan import plan, cloud_xyz, FREE                                   
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE,
                      history=HistoryPolicy.KEEP_LAST)
 MAPPER = "/semantic_mapper/set_parameters"
-HELP = """  chair                 look for it: ranked detections + path to #1 (replans when the map or the robot moves)
+HELP = """  chair                 look for it: ranked detections; then pick one (replans when the map or the robot moves)
+  go 2  (or just 2)     path to that one from the ranking (no path until you pick)
   next / prev           path to the next / previous detection
   pick nearest          instead of the ranking: nearest (by path) | biggest | farthest | rank
   standoff 1.2          stop this far from objects (m)        unknown on|off   allow unseen space
@@ -85,6 +87,7 @@ class Shell(Node):
                        inflate=float(P("inflate", 0.35)), soft=float(P("soft", 0.30)), look=float(P("look", 1.0)),
                        floor_tol=float(P("floor_tol", 0.08)))
         self.pick, self.allow_unknown, self.rank_from, self.start_xy = "rank", False, 0, None
+        self.chosen = None                                    # (x, y) of the instance you picked; None = no path yet
         self.prompt, self.dets, self.legend, self.status = "", None, None, None
         self.all = self.match = None
         self.v_all = self.v_match = 0                         # bump when a new cloud arrives
@@ -145,9 +148,11 @@ class Shell(Node):
     def tick(self):
         if not self.prompt or self.dets is None or self.dets.get("prompt") != self.prompt:
             return
+        if self.pick == "rank" and self.chosen is None:      # wait for you to pick one (`go 2`, or just `2`)
+            return
         r, yaw = self.robot()
         rk = None if r is None else (round(r[0] / 0.3), round(r[1] / 0.3), round(yaw / 0.35))
-        key = (self.v_all, self.v_match, rk, self.start_xy, self.rank_from, self.pick, self.allow_unknown,
+        key = (self.v_all, self.v_match, rk, self.start_xy, self.chosen, self.pick, self.allow_unknown,
                tuple(sorted(self.kw.items())))
         if key == self.last_key and not self.want:
             return
@@ -171,6 +176,17 @@ class Shell(Node):
         groups = [np.nonzero(np.round(rank) == k)[0] for k in ranks] if ranks else []
         if not groups:
             self.clear_path(); self.say(f'"{self.prompt}": no detections to plan to'); return
+        if self.pick == "rank":                              # follow the instance you picked, even if its rank changes
+            cen = np.array([M[g_][:, :2].mean(0) for g_ in groups])
+            d = np.linalg.norm(cen - np.asarray(self.chosen), axis=1)
+            k = int(np.argmin(d))
+            if d[k] > 1.5:
+                self.clear_path()
+                self.say(f'"{self.prompt}": lost the one you picked (nothing within 1.5 m of where it was); pick again')
+                return
+            if k != self.rank_from:
+                self.say(f"  (the one you picked is now #{k + 1})")
+            self.rank_from, self.chosen = k, tuple(np.round(cen[k], 2))
         res = plan(A, M, r, pick=self.pick, allow_unknown=self.allow_unknown, groups=groups,
                    rank_from=self.rank_from, **self.kw)
         self.publish(res)
@@ -191,6 +207,8 @@ class Shell(Node):
             c = x["centroid"]
             lines.append(f"   #{x['rank']}  p {x['p_rank']:.2f}  gate {x['p_gate']:.2f}  {x['size']:5d} blocks  "
                          f"at ({c[0]:.1f}, {c[1]:.1f}, {c[2]:.1f})")
+        if self.pick == "rank" and self.chosen is None:
+            lines.append(f"  type a number (1-{len(dets)}) to plan a path to it")
         print("\n".join(lines) + "\nmap> ", end="", flush=True)
 
     # ---- outputs
@@ -266,9 +284,22 @@ class Shell(Node):
         res = r.results[0]
         return f"{name} = {value}" if res.successful else f"couldn't set {name}: {res.reason or 'refused'}"
 
+    def pick_rank(self, k):
+        dets = (self.dets or {}).get("detections", [])
+        if not dets:
+            print("  no detections to pick from (type a prompt first)"); return
+        if not 0 <= k < len(dets):
+            print(f"  pick 1..{len(dets)}"); return
+        c = dets[k]["centroid"]
+        with self.lock:
+            self.pick, self.rank_from, self.chosen, self.want = "rank", k, (float(c[0]), float(c[1])), True
+        print(f"  going for #{k + 1} at ({c[0]:.1f}, {c[1]:.1f}); it keeps following that one if the ranking shuffles")
+
     def ask(self, text):
         with self.lock:
             self.prompt, self.rank_from, self.last_key, self.dets = text, 0, None, None
+            self.chosen = None
+        self.clear_path()
         self.last_msg = ""
         self.pub_prompt.publish(String(data=text))
 
@@ -293,8 +324,14 @@ def main():
         if line == "help":
             print(HELP); continue
         if line in ("next", "prev"):
-            node.rank_from = max(0, node.rank_from + (1 if line == "next" else -1)); node.pick = "rank"
-            node.want = True; print(f"  going for detection #{node.rank_from + 1}"); continue
+            k = node.rank_from + (1 if line == "next" else -1) if node.chosen is not None else 0
+            node.pick_rank(k); continue
+        if head == "go" or line.isdigit():
+            try:
+                node.pick_rank(int(rest if head == "go" else line) - 1)
+            except ValueError:
+                print("  go <number from the ranking>")
+            continue
         if head == "pick" and rest in ("rank", "nearest", "biggest", "farthest"):
             node.pick = rest; node.want = True; print(f"  pick {rest}"); continue
         if head == "standoff":
