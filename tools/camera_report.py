@@ -111,6 +111,11 @@ def main():
                     print("      cam | " + l)
                 for l in (dm if isinstance(dm, list) else []):
                     print("      dmesg | " + l)
+                for u in (e.get("usb") or {}).get("sysfs") or []:
+                    print("      usb | %s %s at %s" % (u.get("dev"), u.get("product"), u.get("speed")))
+                if e.get("via"):
+                    print("      restarted on: %s" % {"message": "the camera's message", "no_frames": "no frames",
+                                                       "exit": "the camera exiting"}.get(e["via"], e["via"]))
                 if e.get("rails"):
                     print("      rails | " + ", ".join("%s %s" % kv for kv in sorted(e["rails"].items())))
 

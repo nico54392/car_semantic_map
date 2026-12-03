@@ -327,7 +327,7 @@ def main():
 
     st = {"cam_hz": 0.0, "odom_hz": 0.0, "mbs": 0.0, "last_frames": time.time(), "restart_cam": None,
           "last_status": "", "fails": 0, "next_try": 0.0, "cam_start": None, "cam_frames": None,
-          "cam_stopping": False}
+          "cam_stopping": False, "trigger": None}         # trigger: first camera complaint since the last restart
     restarts = []                                         # the "restart" events of this run
     cam_tail = collections.deque(maxlen=20)               # the camera's last output lines (all of them, noise too)
     lock = threading.Lock()
@@ -359,10 +359,12 @@ def main():
                 return
             if name == "odom" and re.search(r"odom \d+ Hz", line):
                 return                                   # zip_send reports the forwarded rate already
-            if name == "camera" and st["restart_cam"] is None:
+            if name == "camera":
                 for pat, kind in TRIGGERS:
                     if pat in line:
-                        st["restart_cam"] = kind         # the first trigger since the last restart is the reason
+                        st["restart_cam"] = kind         # asks for a restart (dropped if it comes during the backoff)
+                        if st["trigger"] is None:
+                            st["trigger"] = kind         # kept until the next restart: that restart's reason
                         break
         if a.verbose or not any(n in line for n in NOISE):
             say("[%s] %s" % (name, line[-160:]))
@@ -401,7 +403,7 @@ def main():
             cam_tail.clear()
         return tail
 
-    def log_restart(kind, exit_code, t_event, boot_event, attempt, next_try_s, tail):
+    def log_restart(kind, exit_code, t_event, boot_event, attempt, next_try_s, tail, via):
         """called right after the camera was started again, so dmesg also has what the kernel said meanwhile"""
         with lock:
             run_s = None if st["cam_start"] is None else round(t_event - st["cam_start"], 1)
@@ -409,7 +411,7 @@ def main():
             st["cam_start"], st["cam_frames"] = time.monotonic(), None
         dm, how = dmesg_usb(boot_event)
         rec = dict(stamp(), event="restart", reason=kind if exit_code is None or kind != "exited" else
-                   "exited(%s)" % exit_code, reason_kind=kind, exit_code=exit_code,
+                   "exited(%s)" % exit_code, reason_kind=kind, via=via, exit_code=exit_code,
                    t_event=round(t_event - t0_mono, 2), run_s=run_s, frames_s=frames_s, attempt=attempt,
                    next_try_s=next_try_s, camera_tail=tail, usb=usb_info(), dmesg=dm, dmesg_cmd=how,
                    temps=temperatures(), rails=power_rails())
@@ -439,8 +441,9 @@ def main():
                         st["last_frames"] = time.time() + grace
                         st["next_try"] = time.time() + grace    # it was just restarted: no second restart on top
                         st["restart_cam"] = None
+                        why, st["trigger"] = st["trigger"], None
                     # a camera that said why before dying (e.g. "No RealSense devices") keeps that as the reason
-                    log_restart(want_cam or "exited", code, t_ev, b_ev, st["fails"], None, tail)
+                    log_restart(why or "exited", code, t_ev, b_ev, st["fails"], None, tail, "exit")
                     want_cam, stale = None, False
         if (want_cam or stale) and not stop.is_set() and now >= st["next_try"]:
             t_ev, b_ev = time.monotonic(), boot_seconds()
@@ -459,7 +462,10 @@ def main():
             with lock:
                 st["last_frames"] = time.time() + grace
                 st["restart_cam"] = None
-            log_restart(want_cam or "stale_frames", None, t_ev, b_ev, st["fails"], round(grace + wait, 1), tail)
+                why, st["trigger"] = st["trigger"], None
+            # no frames, but the camera said why earlier (e.g. "disconnected" during the backoff wait): that's the reason
+            log_restart(why or "stale_frames", None, t_ev, b_ev, st["fails"], round(grace + wait, 1), tail,
+                        "message" if want_cam else "no_frames")
         if now - last_print >= 4.0:
             last_print = now
             with lock:
