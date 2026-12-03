@@ -290,6 +290,8 @@ def main():
                     help="hardware-reset the camera on every start (off: on a shaky USB 2 port a reset can make it vanish)")
     ap.add_argument("--param", action="append", default=[],
                     help="extra camera parameter, repeatable, e.g. --param depth_module.emitter_enabled:=0")
+    ap.add_argument("--link", choices=("wifi", "eth"), default="wifi",
+                    help="how the PC is reached: wifi (wlan0, default) or eth (cable PC <-> dog, all on eth0)")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--log", default=str(LOG), help="camera event log (JSON lines, appended)")
     ap.add_argument("--grace", type=float, default=GRACE, help="s a (re)started camera gets before 'no frames' counts")
@@ -320,6 +322,8 @@ def main():
     base = dict(os.environ)
     wlan = dict(base, CYCLONEDDS_URI="file://%s" % WLAN_XML) if WLAN_XML.exists() else dict(base)
     eth0 = dict(base, CYCLONEDDS_URI="file://%s" % ETH0_XML)
+    if a.link == "eth":                                   # cable to the PC: camera + sender on eth0 too (wlan0 may be down)
+        wlan = eth0
 
     st = {"cam_hz": 0.0, "odom_hz": 0.0, "mbs": 0.0, "last_frames": time.time(), "restart_cam": None,
           "last_status": "", "fails": 0, "next_try": 0.0, "cam_start": None, "cam_frames": None,
@@ -386,7 +390,7 @@ def main():
         kids[k].start()
         time.sleep(1.0)
     st["cam_start"] = time.monotonic()
-    say("running: camera, odom (eth0), send (wlan0). Ctrl-C stops all")
+    say("running: camera, odom (eth0), send (%s). Ctrl-C stops all" % ("eth0" if a.link == "eth" else "wlan0"))
     st["last_frames"] = time.time() + grace              # give the camera time to come up
     last_print = 0.0
 
