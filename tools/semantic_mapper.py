@@ -634,30 +634,36 @@ class SemanticMapper(Node):
         self.get_logger().info(f"stand-in robot at ({T[0, 3]:.2f}, {T[1, 3]:.2f}), heading {math.degrees(yaw):.0f} deg "
                                "(planner: `from x y` to plan from elsewhere)")
 
-    def detection_markers(self, dets):
-        """a see-through box + a label "#1 chair 0.82" per detection (deletes the previous ones first)"""
+    def detection_markers(self, dets, top=5):
+        """per detection (best `top`): an outline box (the blocks inside stay visible) and a small "#1 0.82" just above
+        it (the prompt is in the shell already); deletes the previous ones first"""
         from visualization_msgs.msg import Marker, MarkerArray
+        from geometry_msgs.msg import Point
         ma = MarkerArray()
         clear = Marker(); clear.header.frame_id = self.map_frame; clear.action = Marker.DELETEALL
         ma.markers.append(clear)
         cols = [(1.0, 0.12, 0.12), (1.0, 0.6, 0.0), (1.0, 0.9, 0.0), (1.0, 0.47, 0.78)]
-        for i, d in enumerate(dets[:10]):
+        edges = [(0, 1), (1, 3), (3, 2), (2, 0), (4, 5), (5, 7), (7, 6), (6, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+        for i, d in enumerate(dets[:top]):
             c = cols[min(i, 3)]
+            lo, hi = np.asarray(d["lo"], float), np.asarray(d["hi"], float)
+            corners = [(x, y, z) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
             box = Marker(); box.header.frame_id = self.map_frame; box.ns, box.id = "detections", 2 * i
-            box.type, box.action = Marker.CUBE, Marker.ADD
-            ctr, size = (d["lo"] + d["hi"]) / 2, d["hi"] - d["lo"]
-            box.pose.position.x, box.pose.position.y, box.pose.position.z = map(float, ctr)
+            box.type, box.action = Marker.LINE_LIST, Marker.ADD
             box.pose.orientation.w = 1.0
-            box.scale.x, box.scale.y, box.scale.z = map(float, np.maximum(size, 0.05))
-            box.color.r, box.color.g, box.color.b, box.color.a = (*c, 0.25)
+            box.scale.x = 0.02 if i == 0 else 0.012               # line width: #1 a bit bolder
+            for e in edges:
+                for k in e:
+                    box.points.append(Point(x=float(corners[k][0]), y=float(corners[k][1]), z=float(corners[k][2])))
+            box.color.r, box.color.g, box.color.b, box.color.a = (*c, 1.0)
             txt = Marker(); txt.header.frame_id = self.map_frame; txt.ns, txt.id = "detections", 2 * i + 1
             txt.type, txt.action = Marker.TEXT_VIEW_FACING, Marker.ADD
-            txt.pose.position.x, txt.pose.position.y = float(ctr[0]), float(ctr[1])
-            txt.pose.position.z = float(d["hi"][2] + 0.15)
+            txt.pose.position.x, txt.pose.position.y = float((lo[0] + hi[0]) / 2), float((lo[1] + hi[1]) / 2)
+            txt.pose.position.z = float(hi[2] + 0.06)
             txt.pose.orientation.w = 1.0
-            txt.scale.z = 0.15
+            txt.scale.z = 0.08
             txt.color.r, txt.color.g, txt.color.b, txt.color.a = (*c, 1.0)
-            txt.text = f"#{i + 1} {self.prompt} {d['p_rank']:.2f}"
+            txt.text = f"#{i + 1} {d['p_rank']:.2f}"
             ma.markers.append(box); ma.markers.append(txt)
         return ma
 

@@ -41,7 +41,7 @@ Visualization Manager:
       Queue Size: 2
       Selectable: true
     - Class: rviz_default_plugins/PointCloud2
-      Name: "blocks: class colours (set Size = voxel)"
+      Name: "blocks: class colours (Size = voxel, 0.05)"
       Enabled: true
       Topic:
         Value: /semantic_map/blocks
@@ -50,7 +50,7 @@ Visualization Manager:
         Reliability Policy: Reliable
         History Policy: Keep Last
       Style: Boxes
-      Size (m): 0.04
+      Size (m): 0.05
       Alpha: 1
       Color Transformer: RGB8
       Position Transformer: XYZ
@@ -67,7 +67,7 @@ Visualization Manager:
         Reliability Policy: Reliable
         History Policy: Keep Last
       Style: Boxes
-      Size (m): 0.04
+      Size (m): 0.05
       Alpha: 1
       Color Transformer: Intensity
       Channel Name: intensity
@@ -91,7 +91,7 @@ Visualization Manager:
         Depth: 1
         Reliability Policy: Reliable
       Style: Boxes
-      Size (m): 0.04
+      Size (m): 0.05
       Alpha: 1
       Color Transformer: RGB8
       Position Transformer: XYZ
