@@ -11,6 +11,12 @@ PE-B runs once per keyframe; every combination of settings reuses those features
     python tools/rebuild_live_map.py $L --max_depth 20 --prompt tree      # also: how many points match "tree"
     python tools/rebuild_live_map.py $L --weight pixel view view_depth --max_weight 0 20   # how views are fused
 
+Compare mapping code versions on the same keyframes (see BLOCK_MAP.md, "Comparing mapping versions"):
+    python tools/rebuild_live_map.py $L --config config/live/live.yaml --out /tmp/cmp/new
+    python tools/rebuild_live_map.py $L --config config/live/live.yaml --out /tmp/cmp/old --code /tmp/old_tree
+  --config: map settings from the live yaml (semantic_mapper's), --code: use the car_semantic_map package of another
+  checkout (e.g. a git worktree of an older commit), --out: where the maps go instead of <live folder>/rebuild.
+
 Each setting is written to <live folder>/rebuild/d<max_depth>_s<stride>_v<voxel>[_<weight>][_f<max_weight>]/embedded_map.npz, a folder that
 unity_grid.py --source ai and prompt_drive.py --map ai take like any live map. compare.png = top-down views
 side by side (true colour) with the keyframe track.
@@ -20,9 +26,9 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-from car_semantic_map.online_map import OnlineEmbeddingMap, to_np   # noqa: E402
+# car_semantic_map is imported in main(), after --code says which checkout it comes from
+MAPPER_DEFAULTS = {"edge": 0.05, "occupancy": True}    # semantic_mapper.py defaults that differ from the map class's
 
 
 def depth_report(depth, dmin, dmax):
@@ -54,18 +60,42 @@ def coverage(points, cell=0.5):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("folder", help="live map folder (has keyframes/)")
-    ap.add_argument("--max_depth", type=float, nargs="+", default=[20.0])
-    ap.add_argument("--stride", type=int, nargs="+", default=[2])
-    ap.add_argument("--voxel", type=float, nargs="+", default=[0.1])
+    ap.add_argument("--max_depth", type=float, nargs="+", default=None, help="default 20 (or --config's)")
+    ap.add_argument("--stride", type=int, nargs="+", default=None, help="default 2 (or --config's)")
+    ap.add_argument("--voxel", type=float, nargs="+", default=None, help="default 0.1 (or --config's)")
     ap.add_argument("--min_depth", type=float, default=0.2)
-    ap.add_argument("--weight", nargs="+", default=["pixel"], choices=["pixel", "view", "view_depth"])
-    ap.add_argument("--max_weight", type=float, nargs="+", default=[0.0], help="forgetting cap, 0 = off")
+    ap.add_argument("--weight", nargs="+", default=None, choices=["pixel", "view", "view_depth"])
+    ap.add_argument("--max_weight", type=float, nargs="+", default=None, help="forgetting cap, 0 = off")
+    ap.add_argument("--config", default=None, help="live yaml (config/live/live.yaml): the mapper's map settings")
+    ap.add_argument("--code", default=None, help="repo checkout whose car_semantic_map to use (old version)")
+    ap.add_argument("--out", default=None, help="output folder (default <live folder>/rebuild)")
     ap.add_argument("--backbone", default="pe-b")
     ap.add_argument("--weights", default=None)
     ap.add_argument("--prompt", default=None, help="also report how many points score >= --threshold")
     ap.add_argument("--threshold", type=float, default=0.5)
     ap.add_argument("--no-save", dest="save", action="store_false")
     a = ap.parse_args()
+    code = Path(a.code).expanduser().resolve() if a.code else ROOT
+    sys.path.insert(0, str(code))
+    from car_semantic_map.online_map import OnlineEmbeddingMap, to_np
+    import car_semantic_map.online_map as om
+    print(f"map code: {om.__file__}")
+    import inspect
+    accepted = set(inspect.signature(OnlineEmbeddingMap.__init__).parameters)
+    extra = {}
+    if a.config:
+        import yaml
+        cfg = yaml.safe_load(open(a.config))["semantic_mapper"]["ros__parameters"]
+        extra = {k: v for k, v in dict(MAPPER_DEFAULTS, **cfg).items() if k in accepted}
+        for k in ("max_depth", "stride", "voxel", "weight", "max_weight"):
+            if getattr(a, k) is None and k in extra:
+                setattr(a, k, [extra[k]])
+        extra = {k: v for k, v in extra.items() if k not in ("max_depth", "stride", "voxel", "weight", "max_weight")}
+        print(f"settings from {a.config}: " + ", ".join(f"{k} {v}" for k, v in extra.items()))
+    for k, d in (("max_depth", [20.0]), ("stride", [2]), ("voxel", [0.1]), ("weight", ["pixel"]), ("max_weight", [0.0])):
+        if getattr(a, k) is None:
+            setattr(a, k, d)
+    out_root = Path(a.out).expanduser() if a.out else Path(a.folder) / "rebuild"
 
     kfs = load_keyframes(a.folder)
     H, W = kfs[0]["depth"].shape
@@ -103,7 +133,7 @@ def main():
     results = []
     for md, st, vx, wt, mw in itertools.product(a.max_depth, a.stride, a.voxel, a.weight, a.max_weight):
         m = OnlineEmbeddingMap(ex, backbone=a.backbone, voxel=vx, max_depth=md, min_depth=a.min_depth, stride=st,
-                               weight=wt, max_weight=mw)
+                               weight=wt, max_weight=mw, **extra)
         for k, f in zip(kfs, feats):
             m.insert(k["rgb"], k["depth"], k["K"], k["T_world_cam"], features=f)
         pts = m.points
@@ -117,7 +147,7 @@ def main():
             line += f' | "{a.prompt}": {(sc >= a.threshold).sum()} pts >= {a.threshold:g} (max {sc.max():.2f})'
         print(line)
         if a.save:
-            out = m.save(Path(a.folder) / "rebuild" / tag)
+            out = m.save(out_root / tag)
             print(f"{'':>18}saved {out}")
         results.append((tag, pts, m.colors))
 
@@ -135,7 +165,7 @@ def main():
             ax.set_facecolor("0.15"); ax.set_title(f"{tag}: {len(p)} voxels")
         fig.suptitle("top-down (right = -y, up = x), cyan = keyframe track")
         fig.tight_layout()
-        out = Path(a.folder) / "rebuild" / "compare.png"
+        out = out_root / "compare.png"
         out.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(out, dpi=110)
         print("\ncompare:", out)

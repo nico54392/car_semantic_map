@@ -131,3 +131,31 @@ take the weaker chair), "fire extinguisher" (not there) → none.
 3. RViz, `prompt_console.py` and `prompt_plan.py` as usual. Planner: `from 2.0 1.5` plans from any map point,
    `from robot` goes back to the stand-in
 The saved map keeps fusing if a camera is connected again (`load` + live = continue a map).
+
+## Comparing mapping versions: same keyframes, old vs new code (12-03)
+Every live run records its keyframes (`<run>/keyframes/kf_*.npz`: rgb, depth, K, pose), so two versions of the map
+code can be fed exactly the same input. Differences in the numbers are then the code, not the walk.
+
+1. Old code in a separate worktree (your working copy stays as it is):
+   `git worktree add --detach /tmp/old_tree 00a1dad`   (any commit: yesterday's last one here)
+2. Rebuild with both, live settings (`--config` reads `config/live/live.yaml`; `--code` = which checkout's
+   `car_semantic_map` to use; `--out` keeps them out of the run folder). In the `nico_clip` env:
+   ```
+   L=$HOME/nico_ws/scenes/live_20261202_170921
+   python tools/rebuild_live_map.py $L --config config/live/live.yaml --out /tmp/cmp/new
+   python tools/rebuild_live_map.py $L --config config/live/live.yaml --out /tmp/cmp/old --code /tmp/old_tree
+   ```
+   (~2.5 min each for 468 keyframes, almost all of it PE-B. Rebuilds run PE-B in fp32, without the mapper's
+   keyframe selection: all recorded keyframes go in, so they can differ a bit from the map saved live.)
+3. Numbers side by side (planner grid, robot = last keyframe; `map_metrics.py -h` says what each row means):
+   `python3 tools/map_metrics.py /tmp/cmp/old/d3_s2_v0.05_view_depth_f20 /tmp/cmp/new/d3_s2_v0.05_view_depth_f20`
+4. Done: `git worktree remove /tmp/old_tree`
+
+Live, while mapping: `PYTHONNOUSERSITE=1 python3 tools/map_metrics.py --live` writes a CSV row every 2 s into the
+run folder (free floor, holes, no-go near the robot, pose lag) and on Ctrl-C prints the time to 10 / 20 / 40 m² of
+free floor plus a floor-area-vs-time plot. Same walk with two versions = compare those times.
+
+First comparison (12-03, `live_20261202_170921`): `00a1dad` vs the working copy (speed refactor of
+`online_map.insert/remove`, caches) gave the same map: 68557 blocks in both, same cells, positions identical,
+feature cosine ≥ 0.9997. Floor in that run: 39 m² footprint, 11.9 m² free, 30% holes, but only 0.1 m² reachable
+from the last keyframe (boxed in, open item 1).
