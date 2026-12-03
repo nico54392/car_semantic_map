@@ -104,6 +104,8 @@ class Health(Node):
                             "the camera sees somewhere it mapped before (shell: `localized` to start anyway)")
             if s.get("dropped_no_pose"):
                 parts.append(f"{s['dropped_no_pose']} frames without pose")
+            if s.get("kf_dropped"):
+                parts.append(f"{s['kf_dropped']} keyframes dropped (mapper too slow)")
             if s.get("prompt"):
                 parts.append(f"\"{s['prompt']}\": {s['detections']} detection(s)")
         line = " | ".join(parts)

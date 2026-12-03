@@ -1,0 +1,42 @@
+nohup: ignoring input
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[50/1672] Acc 0.645 mIoU 0.342  (0.23 s/frame)
+[100/1672] Acc 0.611 mIoU 0.295  (0.23 s/frame)
+[150/1672] Acc 0.666 mIoU 0.310  (0.22 s/frame)
+[200/1672] Acc 0.703 mIoU 0.312  (0.22 s/frame)
+[250/1672] Acc 0.728 mIoU 0.313  (0.23 s/frame)
+[300/1672] Acc 0.735 mIoU 0.287  (0.24 s/frame)
+[350/1672] Acc 0.736 mIoU 0.285  (0.23 s/frame)
+[400/1672] Acc 0.740 mIoU 0.285  (0.23 s/frame)
+[450/1672] Acc 0.732 mIoU 0.284  (0.23 s/frame)
+[500/1672] Acc 0.734 mIoU 0.287  (0.23 s/frame)
+[550/1672] Acc 0.740 mIoU 0.265  (0.23 s/frame)
+[600/1672] Acc 0.750 mIoU 0.232  (0.23 s/frame)
+[650/1672] Acc 0.757 mIoU 0.237  (0.23 s/frame)
+[700/1672] Acc 0.761 mIoU 0.223  (0.23 s/frame)
+[750/1672] Acc 0.755 mIoU 0.218  (0.23 s/frame)
+[800/1672] Acc 0.753 mIoU 0.207  (0.23 s/frame)
+[850/1672] Acc 0.750 mIoU 0.197  (0.23 s/frame)
+[900/1672] Acc 0.744 mIoU 0.197  (0.23 s/frame)
+[950/1672] Acc 0.734 mIoU 0.196  (0.23 s/frame)
+[1000/1672] Acc 0.719 mIoU 0.196  (0.23 s/frame)
+[1050/1672] Acc 0.710 mIoU 0.196  (0.23 s/frame)
+[1100/1672] Acc 0.709 mIoU 0.196  (0.23 s/frame)
+[1150/1672] Acc 0.711 mIoU 0.198  (0.23 s/frame)
+[1200/1672] Acc 0.716 mIoU 0.199  (0.23 s/frame)
+[1250/1672] Acc 0.722 mIoU 0.201  (0.23 s/frame)
+[1300/1672] Acc 0.728 mIoU 0.202  (0.23 s/frame)
+[1350/1672] Acc 0.733 mIoU 0.203  (0.23 s/frame)
+[1400/1672] Acc 0.737 mIoU 0.204  (0.23 s/frame)
+[1450/1672] Acc 0.740 mIoU 0.204  (0.23 s/frame)
+[1500/1672] Acc 0.742 mIoU 0.204  (0.23 s/frame)
+[1550/1672] Acc 0.745 mIoU 0.205  (0.23 s/frame)
+[1600/1672] Acc 0.748 mIoU 0.205  (0.23 s/frame)
+[1650/1672] Acc 0.749 mIoU 0.206  (0.23 s/frame)
+
+                            Acc     mIoU mIoU_all    FWIoU        P        R       F1      SCS
+pe-b 2D                   0.750    0.206    0.206    0.643    0.314    0.470    0.282    0.947
+baseline (grass)          0.355    0.020    0.020    0.126    0.020    0.056    0.029    0.854
+control: trav_MAE=0.130  mu_MAE=0.075  obstacle_F1=0.613
+per-class IoU: grass 0.70, sky 0.89, bush 0.33, tree 0.57, concrete 0.01, puddle 0.14, mud 0.10, barrier 0.18, asphalt 0.03, person 0.25, vehicle 0.26, fence 0.05, rubble 0.02, pole 0.10, water 0.02, building 0.04, log 0.01, dirt 0.00
+-> out/rellis_2d_peb/eval2d.json

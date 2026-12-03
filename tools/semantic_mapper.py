@@ -223,7 +223,9 @@ class SemanticMapper(Node):
             if self.standin:
                 self.publish_standin_pose()
         self.lock = threading.Lock()
-        self.jobs = queue.Queue(maxsize=1)                     # newest keyframe only; PE-B runs in a worker
+        self.jobs = queue.Queue(maxsize=int(P("kf_queue", 4)))  # keyframes waiting for PE-B (worker thread);
+        self.n_kf_dropped = 0                                  # when full the oldest is dropped (counted in status)
+        self.fp16 = bool(P("fp16", True))                      # PE-B in half precision: ~2.5x faster, same features
         self.last_kf, self.t_last_kf, self.cam_pose = None, 0.0, None
         self.dirty, self.score_key, self.scores, self.msgs = True, None, None, None
         self.warned = set()
@@ -257,7 +259,7 @@ class SemanticMapper(Node):
         self.pub_blocks = self.create_publisher(PointCloud2, "/semantic_map/blocks", LATCHED)
         self.pub_legend = self.create_publisher(String, "/semantic_map/legend", LATCHED)
         self.pub_status = self.create_publisher(String, "/semantic_map/status", 10)      # 1 Hz health, JSON
-        self.t_last_kf, self.empty_sent = 0.0, False
+        self.t_last_kf, self.t_kf_done, self.empty_sent = 0.0, 0.0, False
         self.blocks_msg = self.legend_msg = None
         self.create_service(Trigger, "/semantic_map/save", self.srv_save)
         self.create_service(Trigger, "/semantic_map/clear", self.srv_clear)
@@ -272,7 +274,7 @@ class SemanticMapper(Node):
             self.old_max_id = int(P("old_max_id", 0))          # last node of the old run (the launch reads it)
             try:
                 from rtabmap_msgs.msg import Info
-                self.create_subscription(Info, P("info_topic", "/rtabmap/info"), self.on_rtab_info, 10)
+                self.create_subscription(Info, P("rtab_info_topic", "/rtabmap/info"), self.on_rtab_info, 10)
             except Exception as e:
                 self.get_logger().error(f"can't read /rtabmap/info ({e}): use `localized` in the shell once the live "
                                         "cloud lines up with the old map")
@@ -331,10 +333,21 @@ class SemanticMapper(Node):
                 self.min_conf, self.dirty = float(p.value), True
             elif p.name == "render":
                 self.render, self.dirty = p.value, True
+            elif p.name in MAP_PARAMS:                         # used per keyframe: node + map copy
+                v = MAP_PARAMS[p.name](p.value)
+                setattr(self, p.name, v)
+                if hasattr(self.map, p.name):
+                    setattr(self.map, p.name, v)
+            elif p.name in NODE_PARAMS:                        # keyframe selection etc.
+                setattr(self, p.name, NODE_PARAMS[p.name](p.value))
+            elif p.name in RESTART_PARAMS:
+                return SetParametersResult(successful=False, reason=f"{p.name} only takes effect at startup "
+                                           "(config/live/live.yaml, then restart the launch)")
         return SetParametersResult(successful=True)
 
     def set_prompt(self, text, from_param=False):
         self.prompt, self.dirty = text.strip(), True
+        self.score_key = None                                   # recompute + resend even if it's the same prompt again
         self.dets, self.dets_msg = [], None
         self.det_markers = self.detection_markers([])           # clears the boxes in RViz
         self.get_logger().info(f'prompt: "{self.prompt}"' if self.prompt else "prompt cleared")
@@ -457,7 +470,10 @@ class SemanticMapper(Node):
             depth = depth[ys][:, xs]
         if self.jobs.full():
             try:
-                self.jobs.get_nowait()                         # drop the older pending keyframe
+                self.jobs.get_nowait()                         # drop the oldest pending keyframe
+                self.n_kf_dropped += 1
+                if self.n_kf_dropped in (1, 10) or self.n_kf_dropped % 50 == 0:
+                    self.get_logger().warn(f"mapper can't keep up: {self.n_kf_dropped} keyframes dropped so far")
             except queue.Empty:
                 pass
         self.jobs.put((rgb, depth, K, T, labels))
@@ -467,7 +483,8 @@ class SemanticMapper(Node):
         while True:
             rgb, depth, K, T, labels = self.jobs.get()
             t0 = time.time()
-            with torch.inference_mode():
+            amp = self.fp16 and str(getattr(self.map.ex, "device", "")).startswith("cuda")
+            with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16, enabled=amp):
                 feats = self.map.ex.image_features(rgb)        # GPU, outside the lock
             feats = to_np(feats)
             with self.lock:
@@ -475,7 +492,8 @@ class SemanticMapper(Node):
                                     n_labels=None if labels is None else N_LABELS)
                 self.dirty = True
                 k = len(self.map.keyframes)
-                self.t_last_kf = time.time()
+                self.t_kf_done = time.time()                   # wall clock, for the status only (t_last_kf =
+                                                               # image time, gates the next keyframe)
             if self.record:
                 try:
                     save_keyframe(Path(self.out_dir) / "keyframes", self.n_rec, rgb, depth, K, T, labels, self.gt_classes)
@@ -498,6 +516,10 @@ class SemanticMapper(Node):
         self.publish_status()
         if self.map.n == 0:
             # empty map (just started or cleared): empty clouds once, so RViz drops the previous run's points
+            if self.dirty:                                      # a prompt on an empty map: say so, don't go silent
+                import json
+                self.pub_dets.publish(String(data=json.dumps({"prompt": self.prompt, "detections": []})))
+                self.dirty = False
             if not self.empty_sent:
                 z3, z = np.zeros((0, 3), np.float32), np.zeros(0, np.float32)
                 empty = make_cloud(z3, z, np.zeros((0, 3), np.uint8), self.map_frame, self.get_clock().now().to_msg())
@@ -542,8 +564,9 @@ class SemanticMapper(Node):
                         self.get_logger().info(f'"{self.prompt}": no detections (no cluster of {int(self.det_min)}+ '
                                                f"blocks reaches {self.threshold:.2f})")
                     lo, med, hi = np.percentile(self.scores, [2, 50, 98]) if len(self.scores) else (0, 0, 0)
+                    mx = self.scores.max() if len(self.scores) else 0.0  # no block shown yet (occupancy) = empty
                     self.get_logger().info(f'"{self.prompt}" ({self.mode}): {hit} / {len(pts)} points >= {self.threshold:.2f}; '
-                                           f"score p2 {lo:.3f} | median {med:.3f} | p98 {hi:.3f} | max {self.scores.max():.3f}"
+                                           f"score p2 {lo:.3f} | median {med:.3f} | p98 {hi:.3f} | max {mx:.3f}"
                                            + (f"; not competing: {dropped}" if dropped else ""))
                 kfs = list(self.map.keyframes)
                 self.dirty = False
@@ -604,9 +627,10 @@ class SemanticMapper(Node):
         now = time.time()
         self.pub_status.publish(String(data=json.dumps({
             "keyframes": len(self.map.keyframes), "blocks": int(self.map.n), "shown": int(self.map.n_visible),
-            "last_keyframe_s": None if not self.t_last_kf else round(now - self.t_last_kf, 1),
+            "last_keyframe_s": None if not self.t_kf_done else round(now - self.t_kf_done, 1),
             "pose_lag_s": None if self.lag is None else round(float(self.lag), 2),
             "waiting": len(self.pending), "dropped_no_pose": int(self.n_dropped),
+            "kf_queue": self.jobs.qsize(), "kf_dropped": int(self.n_kf_dropped),
             "prompt": self.prompt, "detections": len(self.dets) if self.prompt else 0,
             "offline": bool(self.load_path) and self.standin,
             "localizing": not self.localized, "frames_waiting_localize": int(self.n_wait_loc)})))
@@ -718,6 +742,15 @@ class SemanticMapper(Node):
             self.last_kf, self.dirty = None, True
         res.success, res.message = True, "map cleared"
         return res
+
+
+MAP_PARAMS = {"max_depth": float, "stride": int, "edge": float, "max_weight": float, "carve_margin": float,
+              "carve_min": int, "l_hit": float, "l_miss": float, "l_min": float, "l_max": float, "l_show": float,
+              "l_drop": float, "transient_ttl": int, "exclude_margin": float}
+NODE_PARAMS = {"kf_dist": float, "kf_angle": float, "kf_period": float, "kf_still": float, "max_rot_speed": float,
+               "tf_timeout": float, "max_lag": float, "buffer_period": float, "record": bool, "fp16": bool}
+RESTART_PARAMS = {"voxel", "backbone", "weight", "occupancy", "carve", "exclude", "transient", "rgb_topic",
+                  "depth_topic", "info_topic", "pose_source", "pose_topic", "labels_topic", "publish_rate", "kf_queue"}
 
 
 def turbo(t):

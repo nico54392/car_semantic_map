@@ -18,6 +18,9 @@ semantic_mapper:
     kf_angle: 10.0
     kf_still: 3.0
     max_rot_speed: 20.0
+    kf_queue: 4        # keyframes waiting for PE-B; oldest dropped when full (health shows how many)
+    # speed
+    fp16: true         # PE-B in half precision on the GPU: ~2.5x faster, same features (cos 0.9999)
     # block classes (what prompts compete against, and the class colours)
     classes: "floor, wall, door, desk, chair, person, robot, cabinet, box, cable, ceiling"
     # occupancy filter (noise + things that left)

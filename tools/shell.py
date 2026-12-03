@@ -96,6 +96,7 @@ class Shell(Node):
         self.all = self.match = None
         self.v_all = self.v_match = 0                         # bump when a new cloud arrives
         self.last_key, self.last_msg, self.want = None, "", False
+        self.t_ask = None                                     # when the current prompt was sent (no answer yet)
         self.lock = threading.Lock()
         self.tf = tf2_ros.Buffer()
         tf2_ros.TransformListener(self.tf, self, spin_thread=True)
@@ -130,6 +131,8 @@ class Shell(Node):
         with self.lock:
             fresh = self.prompt and d.get("prompt") == self.prompt and d != self.dets
             self.dets = d
+            if fresh:
+                self.t_ask = None
         if fresh:
             self.print_dets(d)
             self.want = True
@@ -150,6 +153,10 @@ class Shell(Node):
 
     # ---- planning: only when the prompt, the map or the robot (>0.3 m / >20 deg) changed
     def tick(self):
+        if self.t_ask is not None and time.time() - self.t_ask > 8.0:
+            self.t_ask = None
+            self.say(f'no answer about "{self.prompt}" from the mapper after 8 s (still starting, busy, or not '
+                     "running? `status`). Type it again to retry")
         if not self.prompt or self.dets is None or self.dets.get("prompt") != self.prompt:
             return
         if self.pick == "rank" and self.chosen is None:      # wait for you to pick one (`go 2`, or just `2`)
@@ -272,13 +279,16 @@ class Shell(Node):
     # ---- talking to the mapper
     def call(self, srv, typ, req, timeout=30.0):
         cli = self.create_client(typ, srv)
-        if not cli.wait_for_service(timeout_sec=2.0):
-            return None
-        fut = cli.call_async(req)
-        t0 = time.time()
-        while not fut.done() and time.time() - t0 < timeout:
-            time.sleep(0.05)
-        return fut.result()
+        try:
+            if not cli.wait_for_service(timeout_sec=2.0):
+                return None
+            fut = cli.call_async(req)
+            t0 = time.time()
+            while not fut.done() and time.time() - t0 < timeout:
+                time.sleep(0.05)
+            return fut.result() if fut.done() else None
+        finally:
+            self.destroy_client(cli)
 
     def set_param(self, name, value):
         req = SetParameters.Request()
@@ -298,18 +308,29 @@ class Shell(Node):
         c = dets[k]["centroid"]
         with self.lock:
             self.pick, self.rank_from, self.chosen, self.want = "rank", k, (float(c[0]), float(c[1])), True
+        self.last_msg = ""                                    # print the path line even if it's the same as before
         print(f"  going for #{k + 1} at ({c[0]:.1f}, {c[1]:.1f}); it keeps following that one if the ranking shuffles")
 
     def ask(self, text):
         with self.lock:
             self.prompt, self.rank_from, self.last_key, self.dets = text, 0, None, None
-            self.chosen = None
+            self.chosen, self.t_ask = None, (time.time() if text else None)
         self.clear_path()
         self.last_msg = ""
         self.pub_prompt.publish(String(data=text))
 
 
+def quiet_shutdown():
+    """quit: the TF listener's thread raises on the way out; that traceback only hides real errors"""
+    names = ("ExternalShutdownException", "RCLError", "InvalidHandle")
+    old = threading.excepthook
+    threading.excepthook = lambda a: None if a.exc_type.__name__ in names else old(a)
+    old_u = sys.unraisablehook
+    sys.unraisablehook = lambda u: None if type(u.exc_value).__name__ in names else old_u(u)
+
+
 def main():
+    quiet_shutdown()
     rclpy.init()
     node = Shell()
     threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
@@ -385,7 +406,7 @@ def main():
             try:
                 v = float(val)
             except ValueError:
-                v = val
+                v = {"true": True, "on": True, "false": False, "off": False}.get(val.lower(), val)
             print("  " + node.set_param(name, v)); continue
         if head == "classes":
             print("  " + node.set_param("classes", rest)); continue

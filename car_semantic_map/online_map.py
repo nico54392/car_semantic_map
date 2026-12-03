@@ -45,6 +45,26 @@ def to_np(x):
         x = x.detach().float().cpu().numpy()
     return np.asarray(x)
 
+def voxel_feature_sums(features, inv, patch, ws, nu):
+    """sum over points of weight x feature of the point's patch, per voxel -> (nu, C) float32.
+    Every point in the same patch has the same feature, so this is a sparse (voxel x patch) weight matrix times
+    the patch features: ~7x faster than np.add.at over every point (scipy); without scipy, the same per
+    (voxel, patch) pair with np.add.reduceat (~2x faster than np.add.at)"""
+    C, h, w = features.shape
+    Fp = features.reshape(C, -1).T.astype(np.float32, copy=False)
+    try:
+        from scipy.sparse import coo_matrix
+    except Exception:                                     # e.g. system python with a mismatched numpy/scipy
+        coo_matrix = None
+    if coo_matrix is not None:
+        Wvp = coo_matrix((ws, (inv, patch)), shape=(nu, h * w)).tocsr()
+        return np.asarray(Wvp @ Fp, np.float32)
+    pair, pinv = np.unique(inv * (h * w) + patch, return_inverse=True)
+    wp = np.bincount(pinv.reshape(-1), ws, minlength=len(pair)).astype(np.float32)
+    vox = pair // (h * w)                                 # sorted; every voxel 0..nu-1 has at least one pair
+    return np.add.reduceat(Fp[pair % (h * w)] * wp[:, None], np.r_[0, np.nonzero(np.diff(vox))[0] + 1], axis=0)
+
+
 class OnlineEmbeddingMap:
     def __init__(self, extractor=None, backbone="pe-b", voxel=0.1, max_depth=5.0, min_depth=0.2,
                  stride=4, ontology=ROOT / "config" / "ontology.json", temperature=100.0, synonym=0.85,
@@ -100,7 +120,9 @@ class OnlineEmbeddingMap:
         self.lsum = None                      # optional GT label votes (N, L) for evaluation
         self.n = 0
         self.keyframes = []                   # T_world_cam of every inserted keyframe
-        self._class_cache = {}
+        self._class_cache = {}                # text side only (class prompts): stays valid while the map changes
+        self.version = 0                      # bumped on every change (changed()): keys the caches below
+        self._feat_cache = self._pp_cache = None
 
     # ------------------------------------------------------------------ building
     def _grow(self, need, C):
@@ -190,20 +212,33 @@ class OnlineEmbeddingMap:
         return len(bad)
 
     def remove(self, rows):
-        """delete blocks (rows) and compact the arrays"""
-        keep = np.ones(self.n, bool)
-        keep[np.asarray(rows)] = False
-        k = np.nonzero(keep)[0]
-        m = len(k)
+        """delete blocks (rows): the last rows move into the holes, so only the moved blocks' index entries change
+        (row order isn't kept; nothing relies on it between keyframes)"""
+        rows = np.unique(np.asarray(rows, np.int64))
+        if len(rows) == 0:
+            return
+        n, m = self.n, self.n - len(rows)
+        for k in self._key(self.ijk[rows]).tolist():
+            self.index.pop(k, None)
+        holes = rows[rows < m]
+        tail = np.ones(n - m, bool)
+        tail[rows[rows >= m] - m] = False
+        fill = np.arange(m, n)[tail]                       # surviving rows past the new end, one per hole
         for name in ("fsum", "csum", "psum", "count", "wsum", "ijk", "hits", "miss", "last_hit", "dyn", "occ", "lsum"):
             a = getattr(self, name)
             if a is not None and len(a):
-                a[:m] = a[k]
-                a[m:self.n] = 0
+                a[holes] = a[fill]
+                a[m:n] = 0
+        self.index.update(zip(self._key(self.ijk[holes]).tolist(), holes.tolist()))
         self.n = m
-        self.index = dict(zip(self._key(self.ijk[:m]).tolist(), range(m)))
-        self._class_cache.clear()
+        self.changed()
+
+    def changed(self):
+        """the map's contents changed: drop everything cached from them"""
+        self.version += 1
         self._block_cache.clear()
+        self._feat_cache = None
+        self._pp_cache = None
 
     def is_transient(self, rows):
         """blocks that were mostly a transient class (e.g. person) in the views that saw them"""
@@ -243,6 +278,7 @@ class OnlineEmbeddingMap:
             self.carve_view(depth, K, T_world_cam)
         pw, u, v, z = self.backproject(depth, K, T_world_cam)
         if len(pw) == 0:
+            self.changed()                                  # carving may still have changed the map
             return 0
         fu = np.clip((u * w) // W, 0, w - 1); fv = np.clip((v * h) // H, 0, h - 1)
         self.last_excluded = 0.0
@@ -252,10 +288,10 @@ class OnlineEmbeddingMap:
             pw, u, v, z, fu, fv = pw[keep], u[keep], v[keep], z[keep], fu[keep], fv[keep]
             if len(pw) == 0:
                 self.keyframes.append(np.asarray(T_world_cam, float))
+                self.changed()
                 return 0
         tmask = self.exclude_mask(features, self.transient)[fv, fu] if self.transient else None
-        feat = features[:, fv, fu].T.astype(np.float32)
-        col = rgb[v, u].astype(np.float32) if rgb is not None else np.zeros((len(u), 3), np.float32)
+        col = rgb[v, u].astype(np.float64) if rgb is not None else np.zeros((len(u), 3), np.float64)
         cell = np.floor(pw / self.voxel).astype(np.int64)
         key = self._key(cell)
         uk, first, inv = np.unique(key, return_index=True, return_inverse=True)
@@ -283,11 +319,14 @@ class OnlineEmbeddingMap:
                 zmean = np.bincount(inv, z, minlength=len(uk)) / nvox
                 wv = np.minimum(1.0, 1.0 / np.maximum(zmean, 1e-3))
             ws = (wv / nvox)[inv]
-        np.add.at(self.fsum, r, feat * ws[:, None].astype(np.float32))
-        np.add.at(self.csum, r, col * ws[:, None].astype(np.float32))
-        np.add.at(self.psum, r, pw * ws[:, None])
-        np.add.at(self.wsum, r, ws)
-        np.add.at(self.count, r, 1)
+        # sums per voxel; rows are unique per voxel, so plain fancy-index += is safe
+        nu = len(uk)
+        self.fsum[rows] += voxel_feature_sums(features, inv, fv * w + fu, ws, nu)
+        for j in range(3):
+            self.csum[rows, j] += np.bincount(inv, col[:, j] * ws, minlength=nu).astype(np.float32)
+            self.psum[rows, j] += np.bincount(inv, pw[:, j] * ws, minlength=nu)
+        self.wsum[rows] += np.bincount(inv, ws, minlength=nu)
+        self.count[rows] += np.bincount(inv, minlength=nu).astype(np.int32)
         self.hits[rows] += 1                                # one view per block
         self.miss[rows] = 0                                 # seen again: the see-through streak restarts
         if self.occupancy:
@@ -310,8 +349,7 @@ class OnlineEmbeddingMap:
             ok = (lab >= 0) & (lab < self.lsum.shape[1])
             np.add.at(self.lsum, (r[ok], lab[ok]), 1)
         self.keyframes.append(np.asarray(T_world_cam, float))
-        self._class_cache.clear()
-        self._block_cache.clear()
+        self.changed()
         self.last_expired = 0
         if self.transient and self.n:                       # transient blocks nobody has seen for a while
             allr = np.arange(self.n)
@@ -354,8 +392,18 @@ class OnlineEmbeddingMap:
 
     @property
     def features(self):
-        f = self.fsum[:self.n][self.visible]
-        return f / np.maximum(np.linalg.norm(f, axis=1, keepdims=True), 1e-8)
+        """normalised embeddings of the visible blocks, computed once per map change (don't modify in place)"""
+        if self._feat_cache is None or self._feat_cache[0] != self.version:
+            f = self.fsum[:self.n][self.visible]
+            self._feat_cache = (self.version, f / np.maximum(np.linalg.norm(f, axis=1, keepdims=True), 1e-8))
+        return self._feat_cache[1]
+
+    def _map_prompt_prob(self, prompt, classes=None):
+        """_prompt_prob over the map's blocks, cached per map change (score() and detect() share it)"""
+        key = (self.version, prompt, tuple(classes) if classes else None)
+        if self._pp_cache is None or self._pp_cache[0] != key:
+            self._pp_cache = (key, self._prompt_prob(self.features, prompt, classes))
+        return self._pp_cache[1]
 
     @property
     def probability(self):
@@ -386,7 +434,7 @@ class OnlineEmbeddingMap:
         A class's similarity = its best prompt. Returns names, label (N,), confidence (N,) = softmax prob of the
         winner, margin (N,) = cosine gap to the runner-up, S (N,K) cosine matrix."""
         names = [c.strip().lower() for c in (classes or list(self.onto)) if c.strip()]
-        key = (tuple(names), self.n, len(self.keyframes))
+        key = (tuple(names), self.version)
         if key in self._block_cache:
             return self._block_cache[key]
         F = self.features
@@ -431,7 +479,7 @@ class OnlineEmbeddingMap:
         F = self.features
         if len(F) == 0:
             return np.zeros(0, np.float32), []
-        p, t, drop = self._prompt_prob(F, prompt, classes)
+        p, t, drop = self._map_prompt_prob(prompt, classes)
         return (t if mode == "cosine" else p), drop
 
     def detect(self, prompt, classes=None, t_block=0.3, min_blocks=5, gate=0.5, rank_T=None):
@@ -447,7 +495,7 @@ class OnlineEmbeddingMap:
         F = self.features
         if len(F) == 0:
             return [], np.zeros(0, np.float32)
-        p, _, _ = self._prompt_prob(F, prompt, classes)
+        p, _, _ = self._map_prompt_prob(prompt, classes)
         cand = np.nonzero(p >= t_block)[0]
         if len(cand) == 0:
             return [], p
@@ -538,6 +586,5 @@ class OnlineEmbeddingMap:
         self.occ[:n] = np.maximum(occ, self.l_show + 0.1)
         self.index = dict(zip(self._key(self.ijk[:n]).tolist(), range(n)))
         self.keyframes = [np.asarray(k, float) for k in z["keyframes"]] if "keyframes" in z.files else []
-        self._class_cache.clear()
-        self._block_cache.clear()
+        self.changed()
         return n
